@@ -15,30 +15,18 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with Scylla Doctor.  If not, see <http://www.gnu.org/licenses/>.
 
-from typing import Set
-
 from common import DictView, Authenticator
-from collectors_base import CollectorStatus, Collector
+from collectors_base import CollectorStatus, ScyllaCqlAwareCollector
 from models.output_entry import OutputEntryType, Level
 
-from utils import Executor
 
-
-class CqlshCollector(Collector):
+class CqlshCollector(ScyllaCqlAwareCollector):
     @property
     def name(self) -> str:
         return "Scylla authentication"
 
-    @property
-    def __collector(self) -> str:
-        return "ScyllaConfigurationFileCollector"
-
-    @property
-    def depends_on(self) -> Set[str]:
-        return {self.__collector}
-
     def _collect(self, vitals: DictView) -> None:
-        output = Executor.cqlsh("HELP", vitals[self.__collector].data)
+        output = self._cqlsh("HELP", vitals)
 
         if not output:
             self.status = CollectorStatus.FAILED
@@ -47,7 +35,7 @@ class CqlshCollector(Collector):
             self.status = CollectorStatus.PASSED
 
 
-class DefaultCredentialsCollector(Collector):
+class DefaultCredentialsCollector(ScyllaCqlAwareCollector):
     """
     Probes whether the default cassandra/cassandra user can log in.
 
@@ -64,21 +52,8 @@ class DefaultCredentialsCollector(Collector):
     def name(self) -> str:
         return "Probe default CQL credentials"
 
-    @property
-    def __collector_cql(self) -> str:
-        return "CqlshCollector"
-
-    @property
-    def __collector_scylla_config(self) -> str:
-        return "ScyllaConfigurationFileCollector"
-
-    @property
-    def depends_on(self) -> Set[str]:
-        return {self.__collector_cql, self.__collector_scylla_config}
-
     def _collect(self, vitals: DictView) -> None:
-        scylla_config = vitals[self.__collector_scylla_config].data
-        authenticator = scylla_config.get('authenticator')
+        authenticator = self._scylla_config(vitals).get('authenticator')
 
         # Only password-capable authenticators that reject bad passwords outright. See
         # Authenticator.password_login_probe_safe (TransitionalAuthenticator is not safe to probe).
@@ -92,7 +67,7 @@ class DefaultCredentialsCollector(Collector):
 
         # Trivial authenticated query — success means the default user can still log in.
         query = "SELECT now() FROM system.local"
-        output = Executor.cqlsh(query, scylla_config, user=self.__DEFAULT_USER, password=self.__DEFAULT_PASSWORD)
+        output = self._cqlsh(query, vitals, user=self.__DEFAULT_USER, password=self.__DEFAULT_PASSWORD)
         default_user_login = 'allowed' if output is not None else 'denied'
         self._data = {'default_user_login': default_user_login}
         self._output.put(
@@ -104,7 +79,7 @@ class DefaultCredentialsCollector(Collector):
         self.status = CollectorStatus.PASSED
 
 
-class RolePermissionsCollector(Collector):
+class RolePermissionsCollector(ScyllaCqlAwareCollector):
     """
     Collects the content of the system.role_permissions table.
     """
@@ -113,21 +88,8 @@ class RolePermissionsCollector(Collector):
     def name(self) -> str:
         return "Collects system.role_permissions content"
 
-    @property
-    def __collector_cql(self) -> str:
-        return "CqlshCollector"
-
-    @property
-    def __collector_scylla_config(self) -> str:
-        return "ScyllaConfigurationFileCollector"
-
-    @property
-    def depends_on(self) -> Set[str]:
-        return {self.__collector_cql, self.__collector_scylla_config}
-
     def _collect(self, vitals: DictView) -> None:
-        query, rows = Executor.read_cql_table(
-            vitals[self.__collector_scylla_config].data, 'system.role_permissions')
+        query, rows = self._read_cql_table(vitals, 'system.role_permissions')
         self._output.put(OutputEntryType.CQL, query, rows, Level.VERBOSE)
 
         # Sort by the 'role' column to make this data comparable between nodes
@@ -135,7 +97,7 @@ class RolePermissionsCollector(Collector):
         self.status = CollectorStatus.PASSED
 
 
-class RolesCollector(Collector):
+class RolesCollector(ScyllaCqlAwareCollector):
     """
     Collects role metadata from system.roles.
 
@@ -150,21 +112,8 @@ class RolesCollector(Collector):
     def name(self) -> str:
         return "Collects system.roles content"
 
-    @property
-    def __collector_cql(self) -> str:
-        return "CqlshCollector"
-
-    @property
-    def __collector_scylla_config(self) -> str:
-        return "ScyllaConfigurationFileCollector"
-
-    @property
-    def depends_on(self) -> Set[str]:
-        return {self.__collector_cql, self.__collector_scylla_config}
-
     def _collect(self, vitals: DictView) -> None:
-        query, rows = Executor.read_cql_table(
-            vitals[self.__collector_scylla_config].data, 'system.roles', columns=self.__COLUMNS)
+        query, rows = self._read_cql_table(vitals, 'system.roles', columns=self.__COLUMNS)
         self._output.put(OutputEntryType.CQL, query, rows, Level.VERBOSE)
 
         # Sort by the 'role' column to make this data comparable between nodes

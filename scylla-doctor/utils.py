@@ -28,6 +28,7 @@ import pathlib
 import re
 import shutil
 import socket
+import sys
 import yaml
 
 import shlex
@@ -1577,8 +1578,31 @@ class Formatter:
         table = self.__TABLE
 
         print(f"  - {name: {table[0]['align']}{table[0]['width'] - 4}}", end="", file=file)
-        print(f"{status: {table[1]['align']}{table[1]['width']}}", end="", file=file)
+        # Pad before colouring: the escape codes would count towards the column width
+        print(self.colorize(f"{status: {table[1]['align']}{table[1]['width']}}", status, file), end="", file=file)
         print(f"{message: {table[2]['align']}{table[2]['width']}}\n", end="", file=file)
+
+    # ANSI colours of the statuses in the text reports
+    __REPORT_COLORS = {'PASSED': '32', 'WARNING': '33', 'FAILED': '31', 'SKIPPED': '90'}
+
+    @classmethod
+    def colorize(cls, text: str, status: str, file=None) -> str:
+        """
+        Colour the text by status. Only for a terminal: reports get piped and pasted into tickets.
+        """
+        stream = file or sys.stdout
+        if os.environ.get('NO_COLOR') or not stream.isatty():
+            return text
+        return f"\033[{cls.__REPORT_COLORS[status]}m{text}\033[0m"
+
+    def print_report_summary(self, counts: List[Tuple[int, Union[str, Tuple[str, str]], str]], file=None):
+        """
+        Print a 'Summary: 4 passed, 1 warning' line out of (count, label, status) items. A label is a word that
+        does not change with the count ("failed") or a (singular, plural) pair.
+        """
+        print("Summary: " + ", ".join(
+            self.colorize(f"{count} {label if isinstance(label, str) else label[count != 1]}", status, file)
+            for count, label, status in counts), file=file)
 
     def print_output_entry(self, entry: OutputEntry, file=None):
 

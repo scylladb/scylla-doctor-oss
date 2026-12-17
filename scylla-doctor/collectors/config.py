@@ -22,7 +22,7 @@ import socket
 from typing import Dict, Set, List, Iterable, Union, Sequence, Tuple
 
 from common import DictView, ConfigParameter, InvalidConfigurationException
-from collectors_base import CollectorStatus, ScyllaConfigurationCollector
+from collectors_base import CollectorStatus, ScyllaConfigurationCollector, ScyllaCqlAwareCollector
 from models.output_entry import OutputEntryType, Level
 
 from utils import Executor, CqlFailedException
@@ -206,18 +206,10 @@ class ScyllaSystemConfigurationFilesCollector(ScyllaConfigurationCollector):
         self.status = CollectorStatus.PASSED
 
 
-class SystemConfigCollector(ScyllaConfigurationCollector):
+class SystemConfigCollector(ScyllaConfigurationCollector, ScyllaCqlAwareCollector):
     @property
     def name(self) -> str:
         return "Collects system.config content"
-
-    @property
-    def __collector_cql(self) -> str:
-        return "CqlshCollector"
-
-    @property
-    def __collector_config(self) -> str:
-        return "ScyllaConfigurationFileCollector"
 
     @property
     def __collector_system_peers_local(self) -> str:
@@ -225,7 +217,7 @@ class SystemConfigCollector(ScyllaConfigurationCollector):
 
     @property
     def depends_on(self) -> Set[str]:
-        return {self.__collector_cql, self.__collector_config, self.__collector_system_peers_local}
+        return {self.__collector_system_peers_local}
 
     @property
     def mask(self) -> Sequence[Union[str, Iterable]]:
@@ -278,7 +270,7 @@ class SystemConfigCollector(ScyllaConfigurationCollector):
 
         try:
             table_name = 'system.config'
-            query, rows = Executor.read_cql_table(vitals[self.__collector_config].data, table_name)
+            query, rows = self._read_cql_table(vitals, table_name)
         except CqlFailedException as e:
             self.status = CollectorStatus.FAILED
             self._message = f"{e}"

@@ -22,7 +22,8 @@ from typing import Any, Optional, List, Tuple, Dict
 import yaml
 
 from analyzers_base import AnalyzerStatus, Analyzer
-from collectors_base import Collector, CollectorStatus, CollectorResult, ScyllaRestApiAwareCollector
+from collectors_base import Collector, CollectorStatus, CollectorResult, ScyllaCqlAwareCollector, \
+    ScyllaRestApiAwareCollector
 from models.output_entry import OutputEntryType
 from utils import Executor
 
@@ -35,7 +36,7 @@ def orig_get_url_content(url: str, headers=None, timeout=2, retries=3, retry_int
 
 
 def orig_read_cql_table(scylla_config, table_name: str,
-                        columns: Optional[List[str]] = None) -> Tuple[str, List[Dict[str, str]]]:
+                        columns: Optional[List[str]] = None, max_rows: int = -1) -> Tuple[str, List[Dict[str, str]]]:
     """
     A placeholder method that is meant to hold the original implementation of Executor.read_cql_table().
     """
@@ -45,6 +46,14 @@ def orig_read_cql_table(scylla_config, table_name: str,
 # Helper stubs, dummy collectors and analyzers for tests
 class DummyBaseCollector(Collector):
     name = "DummyBaseCollector"
+
+    def _collect(self, vitals):
+        self.status = CollectorStatus.PASSED
+        self.launched_ts = time.time()
+
+
+class DummyScyllaCqlAwareCollector(ScyllaCqlAwareCollector):
+    name = "DummyScyllaCqlAwareCollector"
 
     def _collect(self, vitals):
         self.status = CollectorStatus.PASSED

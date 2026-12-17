@@ -692,13 +692,17 @@ class ScyllaSystemConfigurationFilesAnalyzer(Analyzer):
         return {self.__scylla_system_config_file_collector, self.__scylla_version_collector}
 
     def __required_files(self, vitals) -> Set[str]:
-        required_files = {"scylla-housekeeping", "scylla-server"}
+        required_files = {"scylla-server"}
 
         # scylla-jmx has been removed in 2025.1.0.
         # Ref https://forum.scylladb.com/t/release-scylladb-2025-1-part-2/4693
         scylla_version = vitals[self.__scylla_version_collector].data['version']
         if compare_versions(scylla_version, "2025.1.0", "<"):
             required_files.add("scylla-jmx")
+
+        # scylla-housekeeping is no longer shipped starting from 2026.4.0.
+        if compare_versions(scylla_version, "2026.4.0", "<"):
+            required_files.add("scylla-housekeeping")
 
         return required_files
 

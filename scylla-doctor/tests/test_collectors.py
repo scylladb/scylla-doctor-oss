@@ -25,6 +25,7 @@ import os
 import pathlib
 import re
 import socket
+import stat
 from typing import Tuple, List, Dict
 from unittest.mock import patch, Mock
 
@@ -965,7 +966,8 @@ def consistent_topology_supported_get_url_mock(url, headers=None, timeout=2, ret
     return content
 
 
-def return_empty_system_topology_table(config, table_name) -> Tuple[str, List[Dict[str, str]]]:
+def return_empty_system_topology_table(config, table_name, columns=None, max_rows=-1) \
+        -> Tuple[str, List[Dict[str, str]]]:
     """
     Mock the read_cql_table method to return an empty result for the given table.
     :param config: Configuration required for the read_cql_table method
@@ -973,10 +975,11 @@ def return_empty_system_topology_table(config, table_name) -> Tuple[str, List[Di
     """
     if table_name == "system.topology":
         return Executor.read_cql_table_command(table_name), []
-    return tests.helpers.orig_read_cql_table(config, table_name)
+    return tests.helpers.orig_read_cql_table(config, table_name, columns=columns, max_rows=max_rows)
 
 
-def return_not_empty_system_topology_table(config, table_name) -> Tuple[str, List[Dict[str, str]]]:
+def return_not_empty_system_topology_table(config, table_name, columns=None, max_rows=-1) \
+        -> Tuple[str, List[Dict[str, str]]]:
     """
     Mock the read_cql_table method to return a non-empty result for the system.topology table.
     :param config: Configuration required for the read_cql_table method
@@ -984,7 +987,7 @@ def return_not_empty_system_topology_table(config, table_name) -> Tuple[str, Lis
     """
     if table_name == "system.topology":
         return Executor.read_cql_table_command(table_name), [{'some_row': 'data'}]
-    return tests.helpers.orig_read_cql_table(config, table_name)
+    return tests.helpers.orig_read_cql_table(config, table_name, columns=columns, max_rows=max_rows)
 
 
 def _make_system_topology_gossip_mock(gossip_info_override):
@@ -1065,6 +1068,74 @@ def test_SystemTopologyCollectorMock_MultipleBroadcastAddressEntries(doctor_fact
     assert "Multiple broadcast address" in result.message
 
 
+def test_SystemTopologyCollector_missing_table(doctor_factory):
+    """
+    A failed system.topology query is PASSED with no rows only when the table is known to be missing: the node does
+    not advertise Consistent Topology and system_schema.columns, read over a working CQL, does not list the table.
+    Any other failed query is FAILED.
+    """
+    from utils import CqlFailedException
+
+    doctor = doctor_factory(collectors=[SystemTopologyCollector], analyzers=())
+    collector = doctor.collectors['SystemTopologyCollector']
+
+    def vitals(gossip_info: list) -> dict:
+        return {
+            'ScyllaConfigurationFileCollector': CollectorResult(CollectorStatus.PASSED, {}, Output(), ''),
+            'GossipInfoCollector': CollectorResult(CollectorStatus.PASSED, {'gossip_info': gossip_info}, Output(), ''),
+            'SystemPeersLocalCollector': CollectorResult(
+                CollectorStatus.PASSED, {'local': {'broadcast_address': '127.0.0.1'}}, Output(), ''),
+        }
+
+    support_unknown = vitals([])
+    not_supported = vitals([('127.0.0.1', {'SUPPORTED_FEATURES': ['SOME_FEATURE']})])
+    supported = vitals([('127.0.0.1', {'SUPPORTED_FEATURES': ['SUPPORTS_CONSISTENT_TOPOLOGY_CHANGES']})])
+
+    # The table is missing: PASSED, and the messages built before the table check are kept.
+    for case_vitals, consistent_topology_supported, earlier_message in (
+            (not_supported, False, "does not support SUPPORTS_CONSISTENT_TOPOLOGY_CHANGES feature"),
+            (support_unknown, None, "Own broadcast address 127.0.0.1 not found in gossip_info")):
+        with patch.object(Executor, 'read_cql_table', side_effect=CqlFailedException("unconfigured table topology")), \
+                patch.object(Executor, 'read_cql_table_columns', return_value=[]):
+            collector._collect(case_vitals)
+        assert collector.status == CollectorStatus.PASSED
+        assert "system.topology is not listed in system_schema.columns" in collector.result.message
+        assert earlier_message in collector.result.message
+        assert collector.result.data == {'system_topology_rows': [],
+                                         'consistent_topology_supported': consistent_topology_supported}
+
+    # CQL fails as a whole (the schema probe fails too): not a missing table.
+    with patch.object(Executor, 'read_cql_table', side_effect=CqlFailedException("connection refused")), \
+            patch.object(Executor, 'read_cql_table_columns', side_effect=CqlFailedException("connection refused")):
+        collector._collect(not_supported)
+    assert collector.status == CollectorStatus.FAILED
+    assert "connection refused" in collector.result.message
+    assert "system.topology is not listed" not in collector.result.message
+
+    # The table exists, so the query failure is a real one.
+    with patch.object(Executor, 'read_cql_table', side_effect=CqlFailedException("read timeout")), \
+            patch.object(Executor, 'read_cql_table_columns', return_value=['host_id']):
+        collector._collect(not_supported)
+    assert collector.status == CollectorStatus.FAILED
+    assert "read timeout" in collector.result.message
+
+    # A node advertising Consistent Topology always has the table: FAILED without asking the schema.
+    with patch.object(Executor, 'read_cql_table', side_effect=CqlFailedException("read timeout")), \
+            patch.object(Executor, 'read_cql_table_columns', return_value=[]) as read_cql_table_columns:
+        collector._collect(supported)
+    assert collector.status == CollectorStatus.FAILED
+    assert "read timeout" in collector.result.message
+    assert collector.result.data['consistent_topology_supported'] is True
+    read_cql_table_columns.assert_not_called()
+
+    # The schema is probed only when the query fails.
+    with patch.object(Executor, 'read_cql_table', return_value=("SELECT", [])), \
+            patch.object(Executor, 'read_cql_table_columns') as read_cql_table_columns:
+        collector._collect(not_supported)
+    assert collector.status == CollectorStatus.PASSED
+    read_cql_table_columns.assert_not_called()
+
+
 def test_SystemTopologyCollectorMockNotSupported(doctor_factory, await_scylla_start, monkeypatch):
     monkeypatch.setattr(tests.helpers, "orig_get_url_content", Executor.get_url_content)
     monkeypatch.setattr(Executor, "get_url_content", consistent_topology_not_supported_get_url_mock)
@@ -1108,7 +1179,8 @@ def test_SystemTopologyCollector(doctor_factory, await_scylla_start):
     __test_SystemTopologyCollector(doctor_factory, feature_supported=feature_supported, feature_enabled=feature_enabled)
 
 
-def return_system_topology_table_with_unsorted_tokens(config, table_name) -> Tuple[str, List[Dict[str, str]]]:
+def return_system_topology_table_with_unsorted_tokens(config, table_name, columns=None, max_rows=-1) \
+        -> Tuple[str, List[Dict[str, str]]]:
     """
     Mock that returns a system.topology row whose 'tokens' value is intentionally unsorted.
     Used to verify that SystemTopologyCollector sorts tokens before storing them.
@@ -1117,7 +1189,7 @@ def return_system_topology_table_with_unsorted_tokens(config, table_name) -> Tup
         return Executor.read_cql_table_command(table_name), [
             {'host_id': 'some-host-id', 'tokens': "{'token_c', 'token_a', 'token_b'}"}
         ]
-    return tests.helpers.orig_read_cql_table(config, table_name)
+    return tests.helpers.orig_read_cql_table(config, table_name, columns=columns, max_rows=max_rows)
 
 
 def test_SystemTopologyCollectorMockSupportedEnabled_TokensSorted(doctor_factory, await_scylla_start, monkeypatch):
@@ -2676,7 +2748,7 @@ def test_ScyllaClusterTablesDescriptionCollector_merges_tables_and_views(doctor_
         'system_schema.views':  [{'keyspace_name': 'ks', 'view_name': 'mv'}],
     }
 
-    def fake_read_cql_table(scylla_config, table_name, max_rows=-1):
+    def fake_read_cql_table(scylla_config, table_name, columns=None, max_rows=-1):
         return f'SELECT * FROM {table_name}', schema_rows[table_name]
 
     with patch.object(Executor, 'read_cql_table', side_effect=fake_read_cql_table):
@@ -3031,13 +3103,15 @@ def test_ScyllaSSTablesCollector(doctor_factory):
     assert isinstance(result.data['sstables'], dict)
     assert all(isinstance(stems, dict) for stems in result.data['sstables'].values())
     assert isinstance(result.data['other_files'], dict)
+    assert all(size is None or isinstance(size, int) for stems in result.data['sstables'].values()
+               for suffixes in stems.values() for size in suffixes.values())
 
 
 def test_ScyllaSSTablesCollector_stores_nested_sstables():
     """
-    Groups flat paths into data.sstables[directory][stem] = [suffix, ...] and files without '-' into
-    data.other_files[directory] = [name, ...], sorted at every level; directories are dropped; every path is
-    recoverable.
+    Groups flat paths into data.sstables[directory][stem] = {suffix: size, ...} and files without '-' into
+    data.other_files[directory] = {name: size, ...}, sorted at every level; directories are dropped; every path is
+    recoverable. A file that cannot be stat'ed (compacted away meanwhile) stays listed with size None.
     """
     table_dir = '/var/lib/scylla/data/ks1/t1-0123456789abcdef0123456789abcdef'
     legacy_dir = '/var/lib/scylla/data/ks0/t0-abcdef0123456789abcdef0123456789'
@@ -3058,16 +3132,22 @@ def test_ScyllaSSTablesCollector_stores_nested_sstables():
     ]
     expected = {
         'sstables': {
-            legacy_dir: {'ks0-t0-ka-1': ['Data.db']},
-            table_dir: {'md-42-big': ['Data.db'], stem: ['Data.db', 'TOC.txt']},
-            snapshot_dir: {'foo': ['', 'Data.db'], stem: ['Data.db']},
+            legacy_dir: {'ks0-t0-ka-1': {'Data.db': 10}},
+            table_dir: {'md-42-big': {'Data.db': None}, stem: {'Data.db': 1, 'TOC.txt': 0}},
+            snapshot_dir: {'foo': {'': 7, 'Data.db': 6}, stem: {'Data.db': 9}},
         },
-        'other_files': {snapshot_dir: ['foo', 'manifest.json', 'schema.cql']},
+        'other_files': {snapshot_dir: {'foo': 8, 'manifest.json': 5, 'schema.cql': 4}},
     }
+
+    def fake_stat(path):
+        if path == f'{table_dir}/md-42-big-Data.db':
+            raise FileNotFoundError(path)  # deleted by compaction after the glob
+        mode = stat.S_IFDIR if path == f'{table_dir}/snapshots' else stat.S_IFREG
+        return os.stat_result((mode, 0, 0, 0, 0, 0, paths.index(path), 0, 0, 0))
 
     collector = ScyllaSSTablesCollector({}, {'scylla_directory_var': '/var/lib/scylla'})
     with patch.object(glob, 'glob', return_value=paths), \
-            patch('os.path.isdir', side_effect=lambda path: path == f'{table_dir}/snapshots'):
+            patch('os.stat', side_effect=fake_stat) as stat_mock:
         collector._collect({})
 
     assert collector.status == CollectorStatus.PASSED
@@ -3083,6 +3163,8 @@ def test_ScyllaSSTablesCollector_stores_nested_sstables():
     assert_output_gathered(collector.result, OutputEntryType.VALUE, "All 10 files in /var/lib/scylla/data/**/*",
                            value_content=expected_output)
     assert [entry.value for entry in collector.result.output] == [expected_output]
+    # One stat per path, no separate isdir/getsize calls
+    assert stat_mock.call_count == len(paths)
 
 
 def test_ScyllaSSTablesCollector_empty_data_dir():
@@ -3948,7 +4030,7 @@ def test_LargePartitionsCellsRowsCollector_collects_all_three_tables(doctor_fact
         'system.large_rows':       large_rows_rows,
     }
 
-    def fake_read_cql_table(scylla_config, table_name, max_rows=-1):
+    def fake_read_cql_table(scylla_config, table_name, columns=None, max_rows=-1):
         return (f'SELECT * FROM {table_name}', table_data[table_name])
 
     with patch.object(Executor, 'read_cql_table', side_effect=fake_read_cql_table):
@@ -3967,7 +4049,7 @@ def test_LargePartitionsCellsRowsCollector_default_max_rows_passes_minus_one(doc
     collector = _make_large_partitions_collector(doctor_factory)
     seen_max_rows = []
 
-    def fake_read_cql_table(scylla_config, table_name, max_rows=-1):
+    def fake_read_cql_table(scylla_config, table_name, columns=None, max_rows=-1):
         seen_max_rows.append(max_rows)
         return (f'SELECT * FROM {table_name}', [])
 
@@ -3987,7 +4069,7 @@ def test_LargePartitionsCellsRowsCollector_max_rows_forwarded(doctor_factory):
     )
     seen_max_rows = []
 
-    def fake_read_cql_table(scylla_config, table_name, max_rows=-1):
+    def fake_read_cql_table(scylla_config, table_name, columns=None, max_rows=-1):
         seen_max_rows.append(max_rows)
         return (f'SELECT * FROM {table_name}', [])
 
@@ -4018,7 +4100,7 @@ def test_LargePartitionsCellsRowsCollector_masks_all_data_from_drift(doctor_fact
     """
     collector = _make_large_partitions_collector(doctor_factory)
 
-    def fake_read_cql_table(scylla_config, table_name, max_rows=-1):
+    def fake_read_cql_table(scylla_config, table_name, columns=None, max_rows=-1):
         return (f'SELECT * FROM {table_name}', _make_large_table_rows(2, table_name))
 
     with patch.object(Executor, 'read_cql_table', side_effect=fake_read_cql_table):

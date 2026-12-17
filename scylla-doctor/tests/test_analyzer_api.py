@@ -97,3 +97,49 @@ def test_print_results_includes_data_analysis_when_analyzers_ran(doctor_factory)
 
     assert "+ Data analysis" in output
     assert "DummyPassAnalyzer" in output
+
+
+class Terminal(io.StringIO):
+    def isatty(self):
+        return True
+
+
+def test_print_results_full_summary(doctor_factory, monkeypatch):
+    """The summary counts the analyzers, and the failed collectors apart: no analyzer may depend on them."""
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    doctor = doctor_factory(collectors=[DummyBaseCollector, DummyFailedCollector], analyzers=[DummyPassAnalyzer])
+    doctor.run()
+
+    with io.StringIO() as result:
+        doctor.print_results(format=scylla_doctor.DoctorOutputFormat.FULL, file=result)
+        output = result.getvalue()
+
+    assert output.endswith("\nSummary: 1 passed, 0 warnings, 0 failed, 0 skipped, 1 collector failed\n")
+    # Not a terminal: no colours
+    assert "\033[" not in output
+
+
+def test_print_results_full_summary_without_analyzers(doctor_factory):
+    """Stripped builds have no analyzers: the summary counts collectors."""
+    doctor = doctor_factory(collectors=[DummyBaseCollector, DummyFailedCollector], analyzers=())
+    doctor.run()
+
+    with io.StringIO() as result:
+        doctor.print_results(format=scylla_doctor.DoctorOutputFormat.FULL, file=result)
+        output = result.getvalue()
+
+    assert output.endswith("\nSummary: 1 collected, 1 failed, 0 skipped\n")
+
+
+def test_print_results_full_colours_statuses_on_a_terminal(doctor_factory, monkeypatch):
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    doctor = doctor_factory(collectors=[DummyBaseCollector], analyzers=[DummyPassAnalyzer])
+    doctor.run()
+
+    with Terminal() as result:
+        doctor.print_results(format=scylla_doctor.DoctorOutputFormat.FULL, file=result)
+        output = result.getvalue()
+
+    # the status column is padded before it is coloured, so the message column stays aligned
+    assert f"\033[32m{'PASSED':<15}\033[0mok " in output
+    assert "Summary: \033[32m1 passed\033[0m" in output

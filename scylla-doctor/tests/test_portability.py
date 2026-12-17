@@ -28,7 +28,8 @@ import pytest
 def test_portable_launch(packages):
     tmpdir_src = tempfile.TemporaryDirectory()
     tmpdir_dst = tempfile.TemporaryDirectory()
-    for f in ["scylla_doctor.py", "common.py", "utils.py", "analyzers_base.py", "collectors_base.py"]:
+    for f in ["scylla_doctor.py", "common.py", "utils.py", "analyzers_base.py", "collectors_base.py",
+              "html_report.py", "logo.png", "report.css", "report.js", "report.html"]:
         shutil.copy(f, tmpdir_src.name)
     for package in packages:
         shutil.copytree(package, f"{tmpdir_src.name}/{package}")

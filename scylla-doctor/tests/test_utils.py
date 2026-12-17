@@ -31,6 +31,7 @@ from utils import Executor, CqlFailedException, UrlReadFailedException, RestEndp
 from utils import CloudProviderGCP, CloudProviderAWS, CloudProviderAE, CloudProviderOCI, \
     RestEndpointOutputFormatError, ServiceManager, running_in_container
 from common import Authenticator
+from utils import Formatter
 from tests.helpers import live_scylla_cql_config
 
 
@@ -1380,3 +1381,19 @@ def test_Executor_cqlsh_client_node_ssl_live(await_scylla_start) -> None:
         assert os.path.isfile("/etc/scylla/ssl/db.crt")
     finally:
         Executor.set_cqlsh_ssl_functioning(None)
+
+
+# Formatter report unit tests ################################################################################
+@pytest.mark.parametrize("isatty, no_color, expected", [
+    (True, None, "\033[31mFAILED\033[0m"),
+    (True, "1", "FAILED"),   # NO_COLOR wins over a terminal
+    (False, None, "FAILED"),  # piped or redirected
+])
+def test_Formatter_colorize(isatty, no_color, expected, monkeypatch):
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    if no_color:
+        monkeypatch.setenv("NO_COLOR", no_color)
+    stream = Mock()
+    stream.isatty.return_value = isatty
+
+    assert Formatter.colorize("FAILED", "FAILED", file=stream) == expected

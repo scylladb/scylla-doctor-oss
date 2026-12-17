@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import stat
 
 from typing import Dict, Optional, Set, List, Iterable, Union, Sequence
 
@@ -319,9 +320,10 @@ class RAIDSetupCollector(Collector):
 class ScyllaSSTablesCollector(Collector):
     """
     Every file under scylla_directory_var/data. Names with '-' are sstable components, nested as
-    data.sstables[directory][stem] = [suffix, ...] with stem/suffix = basename.rpartition('-'), so a directory and a
-    stem are written once per sstable instead of once per component (~8x smaller vitals). Names without '-'
-    (manifest.json, schema.cql) go to data.other_files[directory] = [basename, ...]. Sorted at every level.
+    data.sstables[directory][stem] = {suffix: size, ...} with stem/suffix = basename.rpartition('-'), so a directory
+    and a stem are written once per sstable instead of once per component (~8x smaller vitals). Names without '-'
+    (manifest.json, schema.cql) go to data.other_files[directory] = {basename: size, ...}. Sorted at every level.
+    A size is st_size in bytes, or None for a file that could not be stat'ed.
     """
 
     @property
@@ -330,24 +332,39 @@ class ScyllaSSTablesCollector(Collector):
 
     def _collect(self, vitals: DictView) -> None:
         data_glob = os.path.join(self._paths['scylla_directory_var'], "data/**/*")
-        files = [file for file in glob.glob(data_glob, recursive=True) if not os.path.isdir(file)]
-        sstables: Dict[str, Dict[str, List[str]]] = {}
-        other_files: Dict[str, List[str]] = {}
-        for file in files:
+        sstables: Dict[str, Dict[str, Dict[str, Optional[int]]]] = {}
+        other_files: Dict[str, Dict[str, Optional[int]]] = {}
+        file_count = 0
+        # One stat per path serves both the directory check and the size: with 100K+ files a separate
+        # os.path.isdir and os.path.getsize would double the syscalls.
+        for file in glob.glob(data_glob, recursive=True):
+            size: Optional[int]
+            try:
+                file_stat = os.stat(file)
+            except OSError:
+                # Compaction deletes sstables while we walk a live node: keep such a file listed, without a size.
+                size = None
+            else:
+                if stat.S_ISDIR(file_stat.st_mode):
+                    continue
+                size = file_stat.st_size
+            file_count += 1
             directory, basename = os.path.split(file)
             stem, dash, suffix = basename.rpartition('-')
             if dash:
-                sstables.setdefault(directory, {}).setdefault(stem, []).append(suffix)
+                sstables.setdefault(directory, {}).setdefault(stem, {})[suffix] = size
             else:
-                other_files.setdefault(directory, []).append(basename)
-        self._data['sstables'] = {directory: {stem: sorted(suffixes) for stem, suffixes in sorted(stems.items())}
+                other_files.setdefault(directory, {})[basename] = size
+        self._data['sstables'] = {directory: {stem: dict(sorted(suffixes.items()))
+                                              for stem, suffixes in sorted(stems.items())}
                                   for directory, stems in sorted(sstables.items())}
-        self._data['other_files'] = {directory: sorted(names) for directory, names in sorted(other_files.items())}
+        self._data['other_files'] = {directory: dict(sorted(names.items()))
+                                     for directory, names in sorted(other_files.items())}
         # Dump the nested data rather than the flat paths so --include-output keeps the same size saving,
         # one line per directory so -v stays readable in a terminal or pager.
         lines = [f"{directory}: {json.dumps(entries)}"
                  for key in ('sstables', 'other_files') for directory, entries in self._data[key].items()]
-        self._output.put(OutputEntryType.VALUE, f"All {len(files)} files in {data_glob}",
+        self._output.put(OutputEntryType.VALUE, f"All {file_count} files in {data_glob}",
                          "\n".join(lines), level=Level.VERBOSE)
         self.status = CollectorStatus.PASSED
 

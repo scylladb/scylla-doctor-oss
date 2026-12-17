@@ -189,6 +189,46 @@ class RaftTopologyRPCStatusAnalyzer(Analyzer):
             self.message = f"There is an ongoing Raft Topology RPC: {topology_rpc_status}."
 
 
+class ScyllaCleanupStateAnalyzer(Analyzer):
+    @property
+    def name(self) -> str:
+        return "Verify no node is marked as needing a cleanup"
+
+    @property
+    def __system_topology_collector(self) -> str:
+        return "SystemTopologyCollector"
+
+    @property
+    def depends_on(self) -> Set[str]:
+        return {self.__system_topology_collector}
+
+    def _analyze(self, vitals: DictView) -> None:
+        """
+        Check that no node has 'cleanup_status' set to 'needed' in the 'system.topology' table.
+        """
+        # Nodes that left the cluster keep their row (and their last cleanup_status), but cannot be cleaned up.
+        rows = [row for row in vitals[self.__system_topology_collector].data['system_topology_rows']
+                if row.get('node_state') != 'left']
+
+        # Older Scylla versions have no 'cleanup_status' column; the table is empty when Consistent Topology is not
+        # in use.
+        if not any('cleanup_status' in row for row in rows):
+            self.status = AnalyzerStatus.SKIPPED
+            self.message = ("No cleanup status found in system.topology "
+                            "(this Scylla version does not track cleanup status or Consistent Topology is not in use)")
+            return
+
+        cleanup_needed_hosts = [row['host_id'] for row in rows if row.get('cleanup_status') == 'needed']
+        if cleanup_needed_hosts:
+            self.status = AnalyzerStatus.WARNING
+            self.message = (f"Cleanup is needed on the following hosts: {', '.join(cleanup_needed_hosts)}. "
+                            f"Run 'nodetool cleanup' on them, otherwise Scylla runs all the pending cleanups "
+                            f"concurrently during the next removenode or decommission.")
+        else:
+            self.status = AnalyzerStatus.PASSED
+            self.message = "No host is marked as needing a cleanup"
+
+
 class TopologyConsistencyAnalyzer(Analyzer):
     @property
     def name(self) -> str:
