@@ -30,11 +30,12 @@ scylla_doctor.py          CLI entry, Doctor / DoctorEnvironment, class discovery
 collectors/<category>.py  Collector subclasses, one module per category
 analyzers/<category>.py   Analyzer subclasses, same category names
 analyzers/helpers.py      helpers several analyzers share (compare_versions, get_url_content, ...)
-collectors_base.py        Collector, CollectorResult, Output, REST API collector bases
+collectors_base.py        Collector, CollectorResult, Output, CQL and REST API collector bases
 analyzers_base.py         Analyzer, AnalyzerStatus
 common.py                 Paths, DictView, config helpers
 utils.py                  Executor (shell, files, REST, CQL), Formatter
 models/output_entry.py    Structured collector output entries
+html_report.py            Single-file HTML report (`--output html`), a tab per category
 scylla_doctor.conf        Default INI config shipped with packages
 ```
 
@@ -254,8 +255,23 @@ Rules:
 - Populate `self._data` with stable keys analyzers and cluster diff rely on.
 - Put raw command/file/API output in `self._output.put(...)` at `Level.VERBOSE` (or `DETAILED` when appropriate).
 - Read config via `self.config.get('key', default)`; paths via `self._paths['scylla_directory_configs']`.
-- Shell/files/network/CQL: use `Executor` (`run_command`, `read_file_content`, `get_url_content`, `read_cql_table`) — not ad-hoc `subprocess`.
+- Shell/files/network: use `Executor` (`run_command`, `read_file_content`, `get_url_content`) — not ad-hoc `subprocess`.
+- CQL: subclass `ScyllaCqlAwareCollector` and call `self._cqlsh(query, vitals)`, `self._read_cql_table(vitals, table)`,
+  `self._read_cql_query(vitals, query)` or `self._read_cql_table_columns(vitals, table)`. The base class depends on
+  `CqlshCollector` and `ScyllaConfigurationFileCollector` and passes the Scylla configuration to `Executor`: do not
+  declare those two or call `Executor.cqlsh` / `Executor.read_cql_*` in a collector. To read a `scylla.yaml` option,
+  use `self._scylla_config(vitals)`.
+- Ask the OS once per object. A node can have 100K+ files under its data directory, so one extra call per file
+  costs 100K+ syscalls. Stat a path once and take its type, size and times from that one result (`os.stat` with
+  `stat.S_ISDIR`, or the `os.DirEntry` objects from `os.scandir`). Do not call `os.path.isdir`, `os.path.getsize`,
+  `os.path.exists` and the like one after another on the same path. Likewise, read a file, run a command or call a
+  REST endpoint once per run, not once per use.
 - REST endpoints: subclass `ScyllaRestApiAwareCollector`; unsupported API → `CollectorStatus.SKIPPED` via base helpers.
+  The base class depends on `SystemConfigCollector` and `_read_scylla_rest_api(endpoint, vitals)` takes the API
+  address and port from it.
+- `depends_on` returns only the dependencies the class itself adds. `Collector` adds the ones its base classes
+  declare (all of them, when it has several), so never merge with `super().depends_on`. A dependency a base class
+  declares cannot be dropped by a subclass. Declare it as a `@property`: a plain class attribute raises `TypeError`.
 - `privileged = True` only when root is required; base class handles skip.
 - `skip_in_container` returns a reason (`Optional[str]`, `None` = runs) when the collector reads host state a
   container usually cannot see (host services, the journal, the host disk inventory); the base class skips it
@@ -375,10 +391,15 @@ Every push to a non-draft PR from this repo runs two bots:
    the first push, `review_max_initial_runs:N`) label sets a larger N (99 at most).
 
 Drafts, fork PRs and closed PRs are skipped; Dependabot PRs get only the resolver. Marking a PR as draft
-also stops a running resolver after its current round. Helper logic and its tests:
+also stops a running resolver after its current round. GitHub runs no `pull_request` workflow while the
+PR conflicts with its base, so merge the base yourself then. Helper logic and its tests:
 `.github/scripts/pr-resolver-tools.sh`, `.github/scripts/test-pr-resolver-tools.sh`. The bots need the
-`ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` repository secret, and `PR_RESOLVER_TOKEN` when branch rules
-keep `github-actions[bot]` from pushing to PR branches.
+`ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` repository secret. With the `LITELLM_BASE_URL` repository
+variable set (the proxy root, no `/v1`), they call that LiteLLM proxy instead, with the `LITELLM_API_KEY`
+secret and the qwen model. `PR_RESOLVER_TOKEN` (a GitHub App token
+or fine-grained PAT with contents:write) is needed when branch rules keep `github-actions[bot]` from pushing
+to PR branches, and for the loop to run on its own: without it, each resolver push waits in the PR for
+someone with write access to approve its review run.
 
 **Labels** limit both bots, or extend the loop for a large PR. Each gate reads them when it runs; adding or
 removing one starts nothing. A label must exist before it can be added (`gh label create <name>`).
@@ -395,7 +416,8 @@ removing one starts nothing. A label must exist before it can be added (`gh labe
 A push is a person's: the resolver's own pushes, and pushes of commits authored by Claude Code
 (`noreply@anthropic.com`), are fix rounds of the push before them. A change of the PR's base branch is not a
 push and does not reset the rounds used. Findings the resolver leaves stay open; a reply on one from someone
-with write access has it act on that thread.
+with write access has it act on that thread. Qodo's reviews and suggestions are ignored: the
+resolver never fixes, answers or resolves them, whoever replies.
 
 **Advisory: pick labels to fit the PR.** No label drops a review pass; the labels limit how many rounds of
 fixes the resolver commits on top of your work.
@@ -416,7 +438,7 @@ push fixes for the same threads the resolver is working on; set `review_stop` fi
 
 | Flag | Purpose |
 |------|---------|
-| `--output full\|short\|json` | Report format |
+| `-o`, `--output full\|short\|cli\|json\|html` | Outputs, comma-separated; `json` prints analyzer results, `html` writes a report file |
 | `--print-filter REGEX` | Filter printed collectors/analyzers |
 | `-d` / `-v` | Detailed / verbose |
 | `-st TEST` | Skip named test |

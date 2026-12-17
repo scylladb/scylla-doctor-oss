@@ -18,10 +18,10 @@
 from typing import Dict, Optional, Set, List, Iterable, Union, Sequence, Tuple
 
 from common import DictView, Paths, ConfigParameter, GossipInfoInvariantValues
-from collectors_base import CollectorStatus, Collector, ScyllaRestApiAwareCollector
+from collectors_base import CollectorStatus, ScyllaCqlAwareCollector, ScyllaRestApiAwareCollector
 from models.output_entry import OutputEntryType, Level
 
-from utils import Executor, CqlFailedException, ServiceManager
+from utils import CqlFailedException, ServiceManager
 
 
 class InvalidGossipInfo(Exception):
@@ -32,14 +32,6 @@ class GossipInfoCollector(ScyllaRestApiAwareCollector):
     @property
     def name(self) -> str:
         return "Collect gossipinfo data"
-
-    @property
-    def __collector_scylla_config(self) -> str:
-        return "SystemConfigCollector"
-
-    @property
-    def depends_on(self) -> Set[str]:
-        return {self.__collector_scylla_config}
 
     def __parse_one_gossipinfo_entry(self, entry: DictView) -> Tuple[str | None, Dict]:
         """
@@ -135,11 +127,7 @@ class GossipInfoCollector(ScyllaRestApiAwareCollector):
             self._message = "Cannot retrieve nodes information because 'scylla' service is down"
             return
 
-        api_address = vitals[self.__collector_scylla_config].data['api_address']['value']
-        api_port = int(vitals[self.__collector_scylla_config].data['api_port']['value'])
-
-        response_json = self._read_scylla_rest_api(endpoint="/failure_detector/endpoints/",
-                                                   api_address=api_address, api_port=api_port)
+        response_json = self._read_scylla_rest_api(endpoint="/failure_detector/endpoints/", vitals=vitals)
 
         # The _data['gossip_info'] structure is a Dict with a host address as a key and Dict of
         # parsed GossipInfoComparableValues values as a value with a GossipInfoComparableValues names as keys:
@@ -173,7 +161,7 @@ class GossipInfoCollector(ScyllaRestApiAwareCollector):
             self.status = CollectorStatus.FAILED
 
 
-class RaftGroup0Collector(Collector):
+class RaftGroup0Collector(ScyllaCqlAwareCollector):
     def __init__(self, configuration: DictView, paths: Paths):
         super().__init__(configuration, paths)
 
@@ -183,18 +171,6 @@ class RaftGroup0Collector(Collector):
     def name(self) -> str:
         return "Collects Raft Group0 state and members"
 
-    @property
-    def __collector_cql(self) -> str:
-        return "CqlshCollector"
-
-    @property
-    def __collector_scylla_config(self) -> str:
-        return "ScyllaConfigurationFileCollector"
-
-    @property
-    def depends_on(self) -> Set[str]:
-        return {self.__collector_cql, self.__collector_scylla_config}
-
     def __read_system_scylla_local_rows(self, vitals: DictView) -> List[Dict[str, str]]:
         """
         :param vitals: vitals collected by dependencies
@@ -202,8 +178,7 @@ class RaftGroup0Collector(Collector):
         """
         if self.__system_scylla_local_rows is None:
             table_name = 'system.scylla_local'
-            query, self.__system_scylla_local_rows = (
-                Executor.read_cql_table(vitals[self.__collector_scylla_config].data, table_name))
+            query, self.__system_scylla_local_rows = self._read_cql_table(vitals, table_name)
             self._output.put(OutputEntryType.CQL, query, self.__system_scylla_local_rows, Level.VERBOSE)
 
         return self.__system_scylla_local_rows
@@ -226,8 +201,7 @@ class RaftGroup0Collector(Collector):
         :return: Sorted list of IDs of hosts belonging to Raft Group0 with the given ID
         """
         table_name = 'system.raft_state'
-        query, rows = (
-            Executor.read_cql_table(vitals[self.__collector_scylla_config].data, table_name))
+        query, rows = self._read_cql_table(vitals, table_name)
         self._output.put(OutputEntryType.CQL, query, rows, Level.VERBOSE)
 
         return sorted([row['server_id'] for row in filter(lambda row: row and row['group_id'] == group0_id, rows)])
@@ -268,18 +242,7 @@ class RaftTopologyRPCStatusCollector(ScyllaRestApiAwareCollector):
     def name(self) -> str:
         return "Ongoing Raft topology RPC status"
 
-    @property
-    def __collector(self) -> str:
-        return "SystemConfigCollector"
-
-    @property
-    def depends_on(self) -> Set[str]:
-        return {self.__collector}
-
     def _collect(self, vitals: DictView) -> None:
-        api_address = vitals[self.__collector].data['api_address']['value']
-        api_port = int(vitals[self.__collector].data['api_port']['value'])
-
         if not ServiceManager().scylla_server_service_active:
             self.status = CollectorStatus.FAILED
             self._message = "Cannot retrieve nodes information because 'scylla' service is down"
@@ -293,7 +256,7 @@ class RaftTopologyRPCStatusCollector(ScyllaRestApiAwareCollector):
         #
         # Ref: https://github.com/scylladb/scylladb/issues/25736
         self._data = self._read_scylla_rest_api(endpoint="/storage_service/raft_topology/cmd_rpc_status",
-                                                api_address=api_address, api_port=api_port)
+                                                vitals=vitals)
         self.status = CollectorStatus.PASSED
 
 
@@ -302,22 +265,11 @@ class ScyllaClusterStatusCollector(ScyllaRestApiAwareCollector):
     def name(self) -> str:
         return "Nodes status"
 
-    @property
-    def __collector(self) -> str:
-        return "SystemConfigCollector"
-
-    @property
-    def depends_on(self) -> Set[str]:
-        return {self.__collector}
-
     def _collect(self, vitals: DictView) -> None:
         if not ServiceManager().scylla_server_service_active:
             self.status = CollectorStatus.FAILED
             self._message = "Cannot retrieve nodes information because 'scylla' service is down"
             return
-
-        api_address = vitals[self.__collector].data['api_address']['value']
-        api_port = int(vitals[self.__collector].data['api_port']['value'])
 
         # status: endpoint
         endpoints = {
@@ -328,30 +280,14 @@ class ScyllaClusterStatusCollector(ScyllaRestApiAwareCollector):
             'moving': "/storage_service/nodes/moving"
         }
 
-        responses = {}
-        for s, e in endpoints.items():
-            responses[s] = self._read_scylla_rest_api(endpoint=e, api_address=api_address, api_port=api_port)
-
-        self._data = {status: response for status, response in responses.items()}
+        self._data = {s: self._read_scylla_rest_api(endpoint=e, vitals=vitals) for s, e in endpoints.items()}
         self.status = CollectorStatus.PASSED
 
 
-class SystemClusterStatusCollector(Collector):
+class SystemClusterStatusCollector(ScyllaCqlAwareCollector):
     @property
     def name(self) -> str:
         return "Collects system.cluster_status content"
-
-    @property
-    def __collector_cql(self) -> str:
-        return "CqlshCollector"
-
-    @property
-    def __collector_scylla_config(self) -> str:
-        return "ScyllaConfigurationFileCollector"
-
-    @property
-    def depends_on(self) -> Set[str]:
-        return {self.__collector_cql, self.__collector_scylla_config}
 
     def _collect(self, vitals: DictView) -> None:
         """
@@ -362,8 +298,7 @@ class SystemClusterStatusCollector(Collector):
         try:
             # A virtual table rebuilt per request can exceed a short server-side timeout; SELECT (not COPY) carries
             # USING TIMEOUT, and no column holds free text (DOCTOR-153).
-            query, rows = Executor.read_cql_query(vitals[self.__collector_scylla_config].data,
-                                                  "SELECT * FROM system.cluster_status")
+            query, rows = self._read_cql_query(vitals, "SELECT * FROM system.cluster_status")
             self._output.put(OutputEntryType.CQL, query, rows, Level.VERBOSE)
 
             addr_to_info = {}
@@ -389,22 +324,10 @@ class SystemClusterStatusCollector(Collector):
             return
 
 
-class SystemPeersLocalCollector(Collector):
+class SystemPeersLocalCollector(ScyllaCqlAwareCollector):
     @property
     def name(self) -> str:
         return "Collects system.peers and system.local content"
-
-    @property
-    def __collector_cql(self) -> str:
-        return "CqlshCollector"
-
-    @property
-    def __collector_scylla_config(self) -> str:
-        return "ScyllaConfigurationFileCollector"
-
-    @property
-    def depends_on(self) -> Set[str]:
-        return {self.__collector_cql, self.__collector_scylla_config}
 
     def __get_peers_info(self, vitals: DictView, table_name: str, address_column: str) \
             -> Dict[str, Dict[str, Union[str, List[str]]]]:
@@ -416,7 +339,7 @@ class SystemPeersLocalCollector(Collector):
         :param address_column: Name of the column which contains the IP address.
         :return: map of a peer address to peer's info defined by the "peer's info" subset of columns
         """
-        query, rows = Executor.read_cql_table(vitals[self.__collector_scylla_config].data, table_name)
+        query, rows = self._read_cql_table(vitals, table_name)
         self._output.put(OutputEntryType.CQL, query, rows, Level.VERBOSE)
 
         # Since peers are inherently different between nodes, we can't store all data from system.peers and
@@ -452,7 +375,7 @@ class SystemPeersLocalCollector(Collector):
             peers_to_info.update(self.__get_peers_info(vitals, table_name, 'broadcast_address'))
 
             # Read the whole contents of system.local
-            _, system_local_rows = Executor.read_cql_table(vitals[self.__collector_scylla_config].data, table_name)
+            _, system_local_rows = self._read_cql_table(vitals, table_name)
             if not system_local_rows:
                 self.status = CollectorStatus.FAILED
                 self._message = "system.local table is empty"
@@ -488,7 +411,7 @@ class SystemPeersLocalCollector(Collector):
         return ['local']  # system.local is different on each node
 
 
-class SystemTabletsCollector(Collector):
+class SystemTabletsCollector(ScyllaCqlAwareCollector):
     """
     Collects tablet ownership from system.tablets.
 
@@ -508,18 +431,6 @@ class SystemTabletsCollector(Collector):
     @property
     def name(self) -> str:
         return "Collects system.tablets content"
-
-    @property
-    def __collector_cql(self) -> str:
-        return "CqlshCollector"
-
-    @property
-    def __collector_scylla_config(self) -> str:
-        return "ScyllaConfigurationFileCollector"
-
-    @property
-    def depends_on(self) -> Set[str]:
-        return {self.__collector_cql, self.__collector_scylla_config}
 
     @property
     def __columns(self) -> List[str]:
@@ -577,7 +488,7 @@ class SystemTabletsCollector(Collector):
             tables.append(entry)
         return tables
 
-    def __read_rows(self, scylla_config, table_name: str, max_rows: int) -> Tuple[str, List[Dict[str, str]]]:
+    def __read_rows(self, vitals: DictView, table_name: str, max_rows: int) -> Tuple[str, List[Dict[str, str]]]:
         """
         Read ownership columns from system.tablets. base_table was added in later Scylla versions
         (co-located tables) and is absent on older ones, so read the table's actual columns and
@@ -585,9 +496,9 @@ class SystemTabletsCollector(Collector):
         error that might be unrelated. Any failure (timeout, connection, pre-tablets system.tablets
         missing, ...) propagates unchanged.
         """
-        available = Executor.read_cql_table_columns(scylla_config, table_name)
+        available = self._read_cql_table_columns(vitals, table_name)
         columns = [c for c in self.__columns if c in available]
-        return Executor.read_cql_table(scylla_config, table_name, columns=columns, max_rows=max_rows)
+        return self._read_cql_table(vitals, table_name, columns=columns, max_rows=max_rows)
 
     def _collect(self, vitals: DictView) -> None:
         """
@@ -596,7 +507,7 @@ class SystemTabletsCollector(Collector):
         max_rows = self._get_config_value('max_rows')
         table_name = 'system.tablets'
         try:
-            query, rows = self.__read_rows(vitals[self.__collector_scylla_config].data, table_name, max_rows)
+            query, rows = self.__read_rows(vitals, table_name, max_rows)
             self._output.put(OutputEntryType.CQL, query, rows, Level.VERBOSE)
 
             self._data = {'tables': self.__group_rows_by_table(rows)}
@@ -613,22 +524,14 @@ class SystemTabletsCollector(Collector):
                 self._message = f"{e}"
 
 
-class SystemTopologyCollector(Collector):
+class SystemTopologyCollector(ScyllaCqlAwareCollector):
     @property
     def name(self) -> str:
         return "Collects system.topology content"
 
     @property
-    def __cqlsh_collector(self) -> str:
-        return "CqlshCollector"
-
-    @property
     def __gossip_info_collector(self) -> str:
         return "GossipInfoCollector"
-
-    @property
-    def __scylla_config_collector(self) -> str:
-        return "ScyllaConfigurationFileCollector"
 
     @property
     def __system_peers_local_collector(self) -> str:
@@ -636,8 +539,7 @@ class SystemTopologyCollector(Collector):
 
     @property
     def depends_on(self) -> Set[str]:
-        return {self.__cqlsh_collector, self.__gossip_info_collector, self.__scylla_config_collector,
-                self.__system_peers_local_collector}
+        return {self.__gossip_info_collector, self.__system_peers_local_collector}
 
     @property
     def __consistent_topology_feature_name(self) -> str:
@@ -690,19 +592,31 @@ class SystemTopologyCollector(Collector):
                 else:
                     collector_data[self.__consistent_topology_supported_data_key] = True
 
-            # Try to read 'system.topology' table
-            query, rows = Executor.read_cql_table(vitals[self.__scylla_config_collector].data, 'system.topology')
-            self._output.put(OutputEntryType.CQL, query, rows, Level.VERBOSE)
+            try:
+                query, rows = self._read_cql_table(vitals, 'system.topology')
+            except CqlFailedException:
+                # system.topology doesn't exist on Scylla versions predating Consistent Topology - that's not a
+                # failure: report no rows, so that analyzers relying on them (e.g. the replication checks of
+                # legacy system_auth) still run. A node advertising the feature always has the table, so there
+                # the failure is a real one. Otherwise the table is missing only if CQL works and the schema
+                # does not list it: a failing probe (CQL down) propagates as a failure. Probe the schema only
+                # here so that the common path stays a single query.
+                if (collector_data[self.__consistent_topology_supported_data_key]
+                        or self._read_cql_table_columns(vitals, 'system.topology')):
+                    raise
+                messages.append("system.topology is not listed in system_schema.columns: the table does not exist")
+            else:
+                self._output.put(OutputEntryType.CQL, query, rows, Level.VERBOSE)
 
-            # If tokens are present - sort them so that this collector's data is comparable to the corresponding
-            # data collected on different nodes of the same cluster.
-            for row in rows:
-                if "tokens" in row:
-                    tokens = row.pop("tokens")
-                    # 'token' key's value is of this format: "{'token1', 'token2', ..., 'tokenN'}"
-                    row["tokens"] = f"{{{', '.join(sorted(tokens.strip('{}').split(', ')))}}}"
+                # If tokens are present - sort them so that this collector's data is comparable to the
+                # corresponding data collected on different nodes of the same cluster.
+                for row in rows:
+                    if "tokens" in row:
+                        tokens = row.pop("tokens")
+                        # 'token' key's value is of this format: "{'token1', 'token2', ..., 'tokenN'}"
+                        row["tokens"] = f"{{{', '.join(sorted(tokens.strip('{}').split(', ')))}}}"
 
-            collector_data[self.__system_topology_rows_data_key] = rows
+                collector_data[self.__system_topology_rows_data_key] = rows
             self.status = CollectorStatus.PASSED
         except Exception as e:
             messages.append(f"{e}")
@@ -717,14 +631,6 @@ class TokenMetadataHostsMappingCollector(ScyllaRestApiAwareCollector):
     def name(self) -> str:
         return "Collect token_metadata hosts IP to UUID mapping"
 
-    @property
-    def __collector_scylla_config(self) -> str:
-        return "SystemConfigCollector"
-
-    @property
-    def depends_on(self) -> Set[str]:
-        return {self.__collector_scylla_config}
-
     def _collect(self, vitals: DictView) -> None:
         """
         Collect token_metadata hosts IP to UUID mapping
@@ -736,10 +642,7 @@ class TokenMetadataHostsMappingCollector(ScyllaRestApiAwareCollector):
             self._message = "Cannot retrieve nodes information because 'scylla' service is down"
             return
 
-        api_address = vitals[self.__collector_scylla_config].data['api_address']['value']
-        api_port = int(vitals[self.__collector_scylla_config].data['api_port']['value'])
-        response_json = self._read_scylla_rest_api(endpoint="/storage_service/host_id", api_address=api_address,
-                                                   api_port=api_port)
+        response_json = self._read_scylla_rest_api(endpoint="/storage_service/host_id", vitals=vitals)
 
         ip_to_uuid: Dict[str, str] = {}
         errors = []

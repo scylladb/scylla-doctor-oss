@@ -26,9 +26,11 @@
 ###############################################################################
 import argparse
 import configparser
+import datetime
 import enum
 import importlib
 import inspect
+import io
 import json
 import os
 import pkgutil
@@ -45,6 +47,7 @@ from analyzers_base import AnalyzerStatus, Analyzer
 from common import read_config_file, scylla_doctor_root
 
 import collectors
+import html_report
 from models.output_entry import Level
 
 from utils import Executor, Formatter, memoize
@@ -91,6 +94,7 @@ class DoctorOutputFormat(enum.Enum):
     FULL = "full"
     SHORT = "short"
     JSON = "json"
+    HTML = "html"
 
     def __str__(self):
         return self.value
@@ -155,14 +159,18 @@ class Doctor:
 
         formatter = Formatter()
 
-        formatter.print_logo(file=file)
-        formatter.print_table_header(file=file)
-
         level = Level.DEFAULT
         if self.environment.args.verbose:
             level = Level.VERBOSE
         elif self.environment.args.detailed:
             level = Level.DETAILED
+
+        if format == DoctorOutputFormat.HTML:
+            self.print_html(formatter, level, file=file)
+            return
+
+        formatter.print_logo(file=file)
+        formatter.print_table_header(file=file)
 
         name_matcher = re.compile(self.environment.args.print_filter)
 
@@ -172,21 +180,97 @@ class Doctor:
                 continue
             result = self.vitals[name]
             formatter.print_table_test_row(f"{name}: {collector.name}",
-                                           result.status.name, result.message, file=file)
+                                           result.status.name, result.message or "", file=file)
             for entry in result.output:
                 if entry.level <= level:
                     formatter.print_output_entry(entry, file=file)
+        collected = [self.vitals[name].status.name for name in self.collectors
+                     if name_matcher.match(name) and name in self.vitals]
 
         analyzers_to_print = [
             (name, analyzer)
             for name, analyzer in self.analyzers.items()
             if name_matcher.match(name) and analyzer.executed
         ]
+        # Summarize the analyzers, plus the failed collectors: one with no analyzer would otherwise go unnoticed.
+        # Without analyzers (stripped build, or none left by the filter), summarize the collectors.
         if analyzers_to_print:
             formatter.print_table_checkup_header("Data analysis", file=file)
             for name, analyzer in analyzers_to_print:
-                formatter.print_table_test_row(f"{name}: {analyzer.name}", analyzer.status.name, analyzer.message,
-                                               file=file)
+                formatter.print_table_test_row(f"{name}: {analyzer.name}", analyzer.status.name,
+                                               analyzer.message or "", file=file)
+            statuses = [analyzer.status.name for _, analyzer in analyzers_to_print]
+            labels: List[Tuple[str, Union[str, Tuple[str, str]]]] = [
+                ('PASSED', "passed"), ('WARNING', ("warning", "warnings")),
+                ('FAILED', "failed"), ('SKIPPED', "skipped")]
+            extra: List[Tuple[int, Union[str, Tuple[str, str]], str]] = [
+                (collected.count('FAILED'), ("collector failed", "collectors failed"), 'FAILED')]
+        else:
+            # collectors have no WARNING status, and the HTML overview calls their PASSED "collected"
+            statuses = collected
+            labels = [('PASSED', "collected"), ('FAILED', "failed"), ('SKIPPED', "skipped")]
+            extra = []
+        counts = [(statuses.count(status), label, status) for status, label in labels] + extra
+        print(file=file)
+        formatter.print_report_summary(counts, file=file)
+
+    def write_outputs(self):
+        """
+        Produce every requested --output, in the given order
+        """
+        for output_format in self.environment.args.output:
+            if output_format == DoctorOutputFormat.HTML:
+                # Render first: a failed render must not leave an empty or partial report behind
+                with io.StringIO() as page:
+                    self.print_results(output_format, file=page)
+                    report = page.getvalue()
+                # The directory of a loaded vitals file may be read-only: report it and go on with the other outputs
+                try:
+                    with open(self.environment.html_file, 'w', encoding="utf-8") as f:
+                        f.write(report)
+                except OSError as error:
+                    print(f"Cannot write HTML report to {self.environment.html_file}: {error}", file=sys.stderr)
+                    continue
+                print(f"HTML report saved to {self.environment.html_file}", file=sys.stderr)
+            else:
+                self.print_results(output_format)
+
+    @staticmethod
+    def category(check: Union[Collector, Analyzer]) -> str:
+        """
+        Tab of the HTML report: the module the check is defined in (a module per category, see AGENTS.md)
+        """
+        return type(check).__module__.rsplit('.', 1)[-1].replace('_', ' ').capitalize()
+
+    def print_html(self, formatter: Formatter, level: Level, file=None):
+        """
+        Print a single-file HTML report: an overview and a tab per category of checks
+        """
+
+        name_matcher = re.compile(self.environment.args.print_filter)
+
+        collected = []
+        for name, collector in self.collectors.items():
+            if not name_matcher.match(name) or name not in self.vitals:
+                continue
+            result = self.vitals[name]
+            with io.StringIO() as output:
+                for entry in result.output:
+                    if entry.level <= level:
+                        # Reuse the text report printer, so the HTML shows the output exactly as '-v' prints it
+                        formatter.print_output_entry(entry, file=output)
+                collected.append({'category': self.category(collector), 'id': name, 'name': collector.name,
+                                  'status': result.status.name, 'message': result.message or "", 'data': result.data,
+                                  'output': output.getvalue()})
+
+        analyzed = [{'category': self.category(analyzer), 'id': name, 'name': analyzer.name,
+                     'status': analyzer.status.name, 'message': analyzer.message or ""}
+                    for name, analyzer in self.analyzers.items() if name_matcher.match(name) and analyzer.executed]
+
+        version = self.vitals['SDVersionCollector'].data.get('version') if 'SDVersionCollector' in self.vitals else None
+        subtitle = f"Scylla Doctor {version or self.read_tool_version()}, " \
+                   f"generated {datetime.datetime.now().astimezone().strftime('%Y-%m-%d %H:%M %Z')}"
+        print(html_report.render(collected, analyzed, subtitle), end="", file=file)
 
     def run_collectors(self):
         for collector in self.collectors.values():
@@ -420,6 +504,14 @@ class Doctor:
 # Arguments and configurations ################################################
 ###############################################################################
 # Functions
+def output_formats(value: str) -> List[DoctorOutputFormat]:
+    try:
+        # dict.fromkeys(): drop duplicates, keep the given order
+        return list(dict.fromkeys(DoctorOutputFormat(name.strip()) for name in value.split(',')))
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(f"{e}; choose from {', '.join(str(f) for f in DoctorOutputFormat)}")
+
+
 def section_option_value(tuple):
     try:
         section, option, value = tuple.split(',', 2)
@@ -458,9 +550,9 @@ class DoctorEnvironment:
         self.__parser.add_argument('--include-output', action='store_true',
                                    help="Include collector output arrays in --save-vitals JSON "
                                         "(omitted by default to save space; also [General] include_output)")
-        self.__parser.add_argument('--output', default=DoctorOutputFormat.FULL, type=DoctorOutputFormat,
-                                   choices=list(DoctorOutputFormat),
-                                   help="Give out full human-readable report, short launch log, or machine-readable analyzers output for further processing")  # noqa: E501
+        self.__parser.add_argument('-o', '--output', default=[DoctorOutputFormat.FULL], type=output_formats,
+                                   metavar="{" + ",".join(str(f) for f in DoctorOutputFormat) + "}[,...]",
+                                   help="Comma-separated outputs, in any order: 'full' human-readable report ending in a summary, 'short' launch log, 'json' analyzer results as JSON, 'html' writes a single-file HTML report next to the vitals file (vitals.html by default). Example: --output full,html. Use 'json' as the only stdout output when the result is parsed: --output json,html")  # noqa: E501
         self.__parser.add_argument('--print-filter', default=".*",
                                    help="Regular expression filter to apply to Collectors and Analyzers names before printing. Print only those which name matches.")  # noqa: E501
         self.__parser.add_argument('--version', help="Print Scylla Doctor version and exit", action="store_true")
@@ -477,6 +569,16 @@ class DoctorEnvironment:
         self._build_epilog()
 
         self.args = self.__parser.parse_args(args)
+
+    @property
+    def html_file(self) -> str:
+        """
+        HTML report location: next to the saved (or loaded) vitals, with an .html extension
+        """
+        vitals_file = self.args.save_vitals or self.args.load_vitals or 'vitals.json'
+        base, extension = os.path.splitext(vitals_file)
+        # Never the vitals file itself, even if it is named *.html
+        return vitals_file + ".html" if extension.lower() == ".html" else base + ".html"
 
     def _build_epilog(self):
         collector_classes, analyzer_classes = _discover_classes()
@@ -580,7 +682,7 @@ def main():
     doctor.run()
 
     # Show results
-    doctor.print_results(doctor_env.args.output)
+    doctor.write_outputs()
 
 
 if __name__ == '__main__':

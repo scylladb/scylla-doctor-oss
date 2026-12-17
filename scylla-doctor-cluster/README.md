@@ -37,7 +37,7 @@ Version mismatch: analyzer: 1.5. Mismatched files: fileA.vitals.json (v1.4), fil
 | `--sd-config-file FILE`                             | Scylla Doctor configuration file name                                                                                          |
 | `--scylla-doctor-path`                              | Path to scylla_doctor tool contents. It is expected to be the same version that was used to collect vitals from Scylla Cluster |
 | `-sov` or `--section-option-value` \<TUPLE STRING\> | Set a configuration file section option value using "SECTION_NAME,OPTION_NAME,[VALUE]" tuple string                            |
-| `--output {txt,json}`                               | Output format: 'txt' for a human-readable format, 'json' for a JSON                                                            |
+| `-o` or `--output {txt,json,short}`                 | Output format: 'txt' for a human-readable format, 'json' for a JSON, 'short' for one `[STATUS]  Check  nodes: message` line per failure, warning and inconsistency and a `Summary:` line counting the failed and warning checks and the inconsistent collectors, as 'txt' and 'json' do. 'short' lists no passed checks; for an inconsistency it names the first differing keys and counts the keys and changes (`differs from node1 in a, b, c and 8 more (11 keys, 11 changes)`), use 'txt' or 'json' for the full diffs. It is coloured on a terminal unless `NO_COLOR` is set |
 
 ### Configuration file
 Configuration file is supposed to be in a Microsoft Windows INI format.

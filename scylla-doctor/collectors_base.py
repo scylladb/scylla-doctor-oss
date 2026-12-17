@@ -313,9 +313,27 @@ class Collector(ConfigValuesParser, abc.ABC):
         """
         return None
 
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """
+        Make depends_on of every class return its own dependencies together with those of all its base classes, so a
+        class declares only what it adds: no subclass merges them itself, and each of several base classes may declare
+        some.
+        """
+        super().__init_subclass__(**kwargs)
+        own = cls.__dict__.get('depends_on')
+        if own is not None:
+            if not isinstance(own, property):
+                raise TypeError(f"{cls.__name__}.depends_on must be a property")
+            # mypy looks depends_on up in the base classes of Collector, but cls is always a subclass of Collector
+            setattr(cls, 'depends_on', property(
+                lambda self: own.fget(self) | super(cls, self).depends_on))  # type: ignore[misc]
+
     @property
     def depends_on(self) -> Set[str]:
-        """Set of other Collectors id's, that must be launched before-hands"""
+        """
+        Set of other Collectors id's, that must be launched before-hands.
+        Return only the dependencies this class adds: the ones declared by its base classes are added to them.
+        """
         return set()
 
     @property
@@ -666,18 +684,67 @@ class ScyllaConfigurationCollector(Collector, abc.ABC):
                       rf'\g<1>{self.redacted_value}', text, flags=re.IGNORECASE)
 
 
+class ScyllaCqlAwareCollector(Collector, abc.ABC):
+    """
+    Base class for Collectors that run CQL through cqlsh.
+    It depends on the collector holding the cqlsh connection settings (scylla.yaml) and on the one checking that cqlsh
+    can log in, so a subclass needs no dependency of its own to run CQL: one with more dependencies returns only those
+    in its `depends_on`. The methods below are the Executor ones of the same name, with the same argument order: the
+    vitals take the position of the Scylla configuration.
+    """
+
+    @property
+    def __collector_cql(self) -> str:
+        return "CqlshCollector"
+
+    @property
+    def __collector_scylla_config(self) -> str:
+        return "ScyllaConfigurationFileCollector"
+
+    @property
+    def depends_on(self) -> Set[str]:
+        # CqlshCollector is itself a CQL collector: it must not depend on itself
+        return {self.__collector_cql, self.__collector_scylla_config} - {self.id}
+
+    def _scylla_config(self, vitals: DictView) -> Dict[str, Any]:
+        """The Scylla configuration (scylla.yaml) the CQL methods connect with"""
+        return vitals[self.__collector_scylla_config].data
+
+    def _cqlsh(self, query: str, vitals: DictView, user: Optional[str] = None, password: Optional[str] = None) -> Any:
+        return Executor.cqlsh(query, self._scylla_config(vitals), user=user, password=password)
+
+    def _read_cql_query(self, vitals: DictView, query: str) -> Tuple[str, List[Dict[str, str]]]:
+        return Executor.read_cql_query(self._scylla_config(vitals), query)
+
+    def _read_cql_table_columns(self, vitals: DictView, table_name: str) -> List[str]:
+        return Executor.read_cql_table_columns(self._scylla_config(vitals), table_name)
+
+    def _read_cql_table(self, vitals: DictView, table_name: str, columns: Optional[List[str]] = None,
+                        max_rows: int = -1) -> Tuple[str, List[Dict[str, str]]]:
+        return Executor.read_cql_table(self._scylla_config(vitals), table_name, columns=columns, max_rows=max_rows)
+
+
 class ScyllaRestApiAwareCollector(Collector, abc.ABC):
     """
     Base class for Collectors that need to read data from Scylla REST API.
+    It depends on the collector holding the REST API address and port, so a subclass needs no dependency of its own
+    to reach the API: one with more dependencies returns only those in its `depends_on`.
     """
 
-    def _read_scylla_rest_api(self, endpoint: str, api_address: str, api_port: int,
+    @property
+    def __collector_system_config(self) -> str:
+        return "SystemConfigCollector"
+
+    @property
+    def depends_on(self) -> Set[str]:
+        return {self.__collector_system_config}
+
+    def _read_scylla_rest_api(self, endpoint: str, vitals: DictView,
                               endpoint_parameters: Optional[str] = None, timeout: int = 2) -> Any:
         """
         Read Scylla REST API endpoint
         :param endpoint: REST API endpoint path, e.g. "/system/some_endpoint"
-        :param api_address: REST API address
-        :param api_port: REST API port
+        :param vitals: vitals collected by dependencies: the REST API address and port are taken from them
         :param endpoint_parameters: Optional endpoint parameters to append to the endpoint URL.
                                     This URL suffix is not part of the endpoint API definition and is not checked for
                                     support.
@@ -693,6 +760,9 @@ class ScyllaRestApiAwareCollector(Collector, abc.ABC):
         def __error(message: str, collector_status: CollectorStatus, exception_type: Type) -> None:
             self.status = collector_status
             raise exception_type(message)
+
+        api_address = vitals[self.__collector_system_config].data['api_address']['value']
+        api_port = int(vitals[self.__collector_system_config].data['api_port']['value'])
 
         endpoint_parsed = pathlib.PurePosixPath(endpoint)
         endpoint_parts = endpoint_parsed.parts
@@ -817,24 +887,16 @@ class ScyllaSimplePerTableRestApiCollector(ScyllaRestApiAwareCollector, Generic[
         return "ScyllaClusterTablesDescriptionCollector"
 
     @property
-    def __collector_scylla_config(self) -> str:
-        return "SystemConfigCollector"
-
-    @property
     def depends_on(self) -> Set[str]:
-        return {self.__collector_tables_description, self.__collector_scylla_config}
+        return {self.__collector_tables_description}
 
     def _collect(self, vitals: DictView) -> None:
-        api_address = vitals[self.__collector_scylla_config].data['api_address']['value']
-        api_port = int(vitals[self.__collector_scylla_config].data['api_port']['value'])
-
         tables_endpoint_info: Dict[str, Dict[str, T]] = {}
         tables_description_info = vitals[self.__collector_tables_description].data
         for keyspace, tables in tables_description_info.items():
             for table in tables:
                 response_json = self._read_scylla_rest_api(endpoint=self._endpoint,
-                                                           endpoint_parameters=f"/{keyspace}:{table}",
-                                                           api_address=api_address, api_port=api_port)
+                                                           endpoint_parameters=f"/{keyspace}:{table}", vitals=vitals)
                 tables_endpoint_info.setdefault(keyspace, {})[table] = self._endpoint_value_converter(response_json)
 
         self._data = tables_endpoint_info

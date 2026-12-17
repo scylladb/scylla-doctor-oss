@@ -78,7 +78,8 @@ full:
 
 .PHONY: copy_stripped
 copy_stripped: version
-	cp scylla_doctor.py common.py utils.py collectors_base.py analyzers_base.py version $(DEST_DIR)
+	cp scylla_doctor.py common.py utils.py collectors_base.py analyzers_base.py html_report.py \
+		logo.png report.css report.js report.html version $(DEST_DIR)
 	cp -r models collectors $(DEST_DIR)
 	find $(DEST_DIR)/models $(DEST_DIR)/collectors -name __pycache__ -prune -exec rm -rf {} +
 

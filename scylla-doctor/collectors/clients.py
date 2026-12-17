@@ -17,31 +17,19 @@
 
 import re
 
-from typing import Set, Iterable, Union, Sequence
+from typing import Iterable, Union, Sequence
 
 from common import DictView
-from collectors_base import CollectorStatus, Collector
+from collectors_base import CollectorStatus, ScyllaCqlAwareCollector
 from models.output_entry import OutputEntryType, Level
 
-from utils import Executor, CqlFailedException
+from utils import CqlFailedException
 
 
-class ClientConnectionCollector(Collector):
+class ClientConnectionCollector(ScyllaCqlAwareCollector):
     @property
     def name(self) -> str:
         return "Collects all client connection information (e.g. driver, ports)"
-
-    @property
-    def __collector_cql(self) -> str:
-        return "CqlshCollector"
-
-    @property
-    def __collector_config(self) -> str:
-        return "ScyllaConfigurationFileCollector"
-
-    @property
-    def depends_on(self) -> Set[str]:
-        return {self.__collector_cql, self.__collector_config}
 
     @property
     def mask(self) -> Sequence[Union[str, Iterable]]:
@@ -55,7 +43,7 @@ class ClientConnectionCollector(Collector):
     def _collect(self, vitals: DictView) -> None:
         try:
             table_name = 'system.clients'
-            query, rows = Executor.read_cql_table(vitals[self.__collector_config].data, table_name)
+            query, rows = self._read_cql_table(vitals, table_name)
             self._output.put(OutputEntryType.CQL, query, rows, Level.VERBOSE)
         except CqlFailedException as e:
             self.status = CollectorStatus.FAILED
@@ -72,7 +60,7 @@ class ClientConnectionCollector(Collector):
         self.status = CollectorStatus.PASSED
 
 
-class ServiceLevelsCollector(Collector):
+class ServiceLevelsCollector(ScyllaCqlAwareCollector):
     """
     Collects service levels from system.service_levels_v2.
 
@@ -85,23 +73,10 @@ class ServiceLevelsCollector(Collector):
     def name(self) -> str:
         return "Collects cluster service levels"
 
-    @property
-    def __collector_cql(self) -> str:
-        return "CqlshCollector"
-
-    @property
-    def __collector_scylla_config(self) -> str:
-        return "ScyllaConfigurationFileCollector"
-
-    @property
-    def depends_on(self) -> Set[str]:
-        return {self.__collector_cql, self.__collector_scylla_config}
-
     def _collect(self, vitals: DictView) -> None:
         table_name = 'system.service_levels_v2'
         try:
-            query, rows = Executor.read_cql_table(
-                vitals[self.__collector_scylla_config].data, table_name)
+            query, rows = self._read_cql_table(vitals, table_name)
             self._output.put(OutputEntryType.CQL, query, rows, Level.VERBOSE)
 
             self._data = {}

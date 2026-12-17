@@ -92,7 +92,6 @@ class ScyllaServicesAnalyzer(Analyzer):
         services = [
             {"scylla-server", "scylla"},
             {"node-exporter", "scylla-node-exporter"},
-            {"scylla-housekeeping-daily", "scylla-housekeeping"},
             {"scylla-manager-agent"}
         ]
 
@@ -101,6 +100,10 @@ class ScyllaServicesAnalyzer(Analyzer):
         scylla_version = vitals[self.__scylla_version_collector].data['version']
         if compare_versions(scylla_version, "2025.1.0", "<"):
             services.append({"scylla-jmx"})
+
+        # scylla-housekeeping is no longer shipped starting from 2026.4.0.
+        if compare_versions(scylla_version, "2026.4.0", "<"):
+            services.append({"scylla-housekeeping-daily", "scylla-housekeeping"})
 
         # scylla-fstrim service is special.
         # If scylla directories are all mounted with a 'dicard' option then it doesn't need to

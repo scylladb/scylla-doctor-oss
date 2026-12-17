@@ -221,7 +221,8 @@ class ScyllaSSTablesAnalyzer(Analyzer):
                                  r"(Digest\.(crc32|adler32|sha1))|"
                                  r"TOC\.txt)$")
 
-        # ScyllaSSTablesCollector stores {directory: {stem: [suffix, ...]}}. The stem carries the format, but only
+        # ScyllaSSTablesCollector stores {directory: {stem: {suffix: size, ...}}} (a list of suffixes in vitals
+        # saved before the sizes were collected; both iterate as suffixes). The stem carries the format, but only
         # the suffix says whether the entry is an sstable at all: pending_delete/sstables-<min>-<max>.log splits on
         # '-' too and must not be checked against the format.
         for stems in vitals[self.__sstables_collector].data['sstables'].values():

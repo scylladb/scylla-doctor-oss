@@ -236,3 +236,13 @@ v1.15
    * scylla-doctor: split collectors.py and analyzers.py into category packages, one module per category by @vreniers in https://github.com/scylladb/scylla-doctor/pull/340
    * ScyllaSSTablesCollector: nest the file list by directory and sstable stem by @vreniers in https://github.com/scylladb/scylla-doctor/pull/323
    * Record when the vitals were collected by @vreniers in https://github.com/scylladb/scylla-doctor/pull/346
+
+v1.16
+ * Fixes:
+   * analyzers: Require scylla-housekeeping only before Scylla 2026.4 by @igorribeiroduarte in https://github.com/scylladb/scylla-doctor/pull/369
+ * Enhancements:
+   * scylla-doctor: --output html, comma-separated --output list by @ManjotS in https://github.com/scylladb/scylla-doctor/pull/349
+   * Add ScyllaCleanupStateAnalyzer: warn when a node is marked as needing a cleanup by @ManjotS in https://github.com/scylladb/scylla-doctor/pull/360
+   * tests: ScyllaConfigurationConsistencyAnalyzer: cover 'true', 'false' and 'warn' tri-state values in system.config by @ManjotS in https://github.com/scylladb/scylla-doctor/pull/355
+   * ScyllaSSTablesCollector: collect the size of every file by @ManjotS in https://github.com/scylladb/scylla-doctor/pull/354
+   * collectors: CQL and REST API base classes declare their dependencies and connection settings (DOCTOR-118) by @ManjotS in https://github.com/scylladb/scylla-doctor/pull/364

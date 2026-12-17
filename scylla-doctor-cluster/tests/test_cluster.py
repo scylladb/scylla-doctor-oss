@@ -24,7 +24,11 @@ import pytest
 from collectors_base import CollectorStatus
 from scylla_doctor_cluster import (
     Configuration,
+    DoctorClusterOutputFormat,
     analyze_cluster,
+    describe_diff,
+    print_report_results,
+    print_results,
     verify_cluster_vitals_versions,
     remove_key,
     strip_similar,
@@ -356,3 +360,59 @@ def test_verify_cluster_vitals_versions_ok_when_all_match(monkeypatch, tmp_path)
 
     files = sorted(str(p) for p in vitals_dir.glob("*.vitals.json"))
     verify_cluster_vitals_versions(files)
+
+
+# Report output ###############################################################
+
+FAILURES = {"RAMAnalyzer": {"Not enough RAM": ["node1", "node2"]}}
+WARNINGS = {"SwapAnalyzer": {"No swap": ["node2"], "Swap too small": ["node3"]}}
+INCONSISTENCIES = {"CPUSetCollector": [["node1", "node2", {"values_changed": {}}],
+                                       ["node1", "node3", {"values_changed": {"root.data['cpuset']": {}}}]]}
+
+
+def test_print_report_results(capsys):
+    print_report_results(["node1", "node2", "node3"], FAILURES, WARNINGS, INCONSISTENCIES)
+
+    # the counts are of the checks and collectors, as in the txt and json outputs, not of the printed lines
+    assert capsys.readouterr().out == (
+        "Analysis:\n"
+        "  [FAILED]   RAMAnalyzer   node1, node2: Not enough RAM\n"
+        "  [WARNING]  SwapAnalyzer  node2: No swap\n"
+        "  [WARNING]  SwapAnalyzer  node3: Swap too small\n"
+        "\n"
+        "Inconsistencies:\n"
+        "  [FAILED]   CPUSetCollector  node2: differs from node1\n"
+        "  [FAILED]   CPUSetCollector  node3: differs from node1 in cpuset (1 key, 1 change)\n"
+        "\n"
+        "Summary: 3 nodes, 1 warning, 1 failed, 1 inconsistency\n"
+    )
+
+
+@pytest.mark.parametrize("diff,expected", [
+    ({}, "differs from node1"),
+    ({'values_changed': {"root.data['a']": {}, "root.data['a'][1]": {}}, 'type_changes': {"root.message": {}}},
+     "differs from node1 in a, message (2 keys, 3 changes)"),
+    ({'dictionary_item_added': ["root.data['a']", "root.data['b']"],
+      'dictionary_item_removed': ["root.data['c']", "root.data['d']", "root.data['e']"]},
+     "differs from node1 in a, b, c and 2 more (5 keys, 5 changes)"),
+    ({'values_changed': {"root['x']": {}}}, "differs from node1 in x (1 key, 1 change)"),
+    ({'values_changed': {"root[\"it's\"]": {}, "root[0]": {}}}, "differs from node1 (2 changes)"),
+])
+def test_describe_diff(diff, expected):
+    assert describe_diff("node1", diff) == expected
+
+
+def test_print_report_results_healthy_cluster(capsys):
+    print_report_results(["node1"], {}, {}, {})
+
+    assert capsys.readouterr().out == "Summary: 1 node, 0 warnings, 0 failed, 0 inconsistencies\n"
+
+
+@pytest.mark.parametrize("flag", ["-o", "--output"])
+def test_output_option_selects_short(flag, capsys, monkeypatch):
+    monkeypatch.setattr(sys, 'argv', ['scylla_doctor_cluster.py', '--dir', '/tmp', flag, 'short'])
+    config = Configuration()
+    assert config.output_format == DoctorClusterOutputFormat.SHORT
+
+    print_results(config, ["node1"], FAILURES, {}, {})
+    assert "[FAILED]   RAMAnalyzer  node1, node2: Not enough RAM" in capsys.readouterr().out

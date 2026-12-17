@@ -80,6 +80,7 @@ from analyzers.topology import (
     RaftEnablementAnalyzer,
     RaftTopologyEnablementAnalyzer,
     RaftTopologyRPCStatusAnalyzer,
+    ScyllaCleanupStateAnalyzer,
     TopologyConsistencyAnalyzer,
 )
 from analyzers.tuning import (
@@ -986,6 +987,38 @@ def test_RaftTopologyEnablementAnalyzer():
     ])
 
 
+def test_ScyllaCleanupStateAnalyzer():
+    analyzer = ScyllaCleanupStateAnalyzer({})
+    analyzer.analyze({})
+    assert_analyzer_result(analyzer, AnalyzerStatus.FAILED,
+                           "Required SystemTopologyCollector results not found")
+
+    not_tracked = ("No cleanup status found in system.topology "
+                   "(this Scylla version does not track cleanup status or Consistent Topology is not in use)")
+    check_analyzer(analyzer, "SystemTopologyCollector", [
+        ({'system_topology_rows': [], 'consistent_topology_supported': False},
+         AnalyzerResult(AnalyzerStatus.SKIPPED, not_tracked)),
+        # Scylla version that does not track cleanup status: no 'cleanup_status' column
+        ({'system_topology_rows': [{"upgrade_state": "done", "host_id": "1"}], 'consistent_topology_supported': True},
+         AnalyzerResult(AnalyzerStatus.SKIPPED, not_tracked)),
+        ({'system_topology_rows': [{"cleanup_status": "clean", "host_id": "1"},
+                                   {"cleanup_status": "running", "host_id": "2"},
+                                   {"cleanup_status": "", "host_id": "3"}],
+          'consistent_topology_supported': True},
+         AnalyzerResult(AnalyzerStatus.PASSED, "No host is marked as needing a cleanup")),
+        ({'system_topology_rows': [{"cleanup_status": "needed", "host_id": "1"},
+                                   {"cleanup_status": "clean", "host_id": "2"},
+                                   {"cleanup_status": "needed", "host_id": "3"}],
+          'consistent_topology_supported': True},
+         AnalyzerResult(AnalyzerStatus.WARNING, "Cleanup is needed on the following hosts: 1, 3.")),
+        # A node that left the cluster cannot be cleaned up
+        ({'system_topology_rows': [{"cleanup_status": "needed", "host_id": "1", "node_state": "left"},
+                                   {"cleanup_status": "clean", "host_id": "2", "node_state": "normal"}],
+          'consistent_topology_supported': True},
+         AnalyzerResult(AnalyzerStatus.PASSED, "No host is marked as needing a cleanup")),
+    ])
+
+
 def test_NTPStatusAnalyzer():
     analyzer = NTPStatusAnalyzer({})
     analyzer.analyze({})
@@ -1507,6 +1540,19 @@ def test_ScyllaSystemConfigurationFilesAnalyzer():
             ({'files': required_files},
              AnalyzerResult(AnalyzerStatus.PASSED, "are present")),
         ], initial_vitals=vitals)
+
+
+@pytest.mark.parametrize("version, expected_status, expected_message", [
+    ('2026.3.8', AnalyzerStatus.FAILED, "scylla-housekeeping not found"),
+    ('2026.4.0', AnalyzerStatus.PASSED, "are present"),
+])
+def test_ScyllaSystemConfigurationFilesAnalyzer_housekeeping(version, expected_status, expected_message):
+    vitals = {'ScyllaVersionCollector': CollectorResult(CollectorStatus.PASSED, {'version': version}, Output(), '')}
+
+    check_analyzer(ScyllaSystemConfigurationFilesAnalyzer({}), "ScyllaSystemConfigurationFilesCollector", [
+        ({'files': {'scylla-server': {}}, 'directory': '/etc/default'},
+         AnalyzerResult(expected_status, expected_message)),
+    ], initial_vitals=vitals)
 
 
 def test_RAMAnalyzer():
@@ -2359,6 +2405,25 @@ def test_ScyllaServicesAnalyzer():
         ], initial_vitals=vitals_no_discard)
 
 
+@pytest.mark.parametrize("version, expected_status, expected_message", [
+    ('2026.3.8', AnalyzerStatus.FAILED, "(not found)"),
+    ('2026.4.0', AnalyzerStatus.PASSED, "All services"),
+])
+def test_ScyllaServicesAnalyzer_housekeeping(version, expected_status, expected_message):
+    vitals = {
+        'ScyllaVersionCollector': CollectorResult(CollectorStatus.PASSED, {'version': version}, Output(), ''),
+        'StorageConfigurationCollector': CollectorResult(
+            CollectorStatus.PASSED,
+            {'data_file_directories': {'/my/path': {'mount_options': ['rw', 'discard']}}}, Output(), '')
+    }
+    services = {service: {"active": True, "autostarts": True}
+                for service in ("scylla-server", "scylla-node-exporter", "scylla-manager-agent")}
+
+    check_analyzer(ScyllaServicesAnalyzer({}), "ScyllaServicesCollector", [
+        (services, AnalyzerResult(expected_status, expected_message)),
+    ], initial_vitals=vitals)
+
+
 def test_ScyllaSeedsAnalyzer():
     analyzer = ScyllaSeedsAnalyzer({})
     analyzer.analyze({})
@@ -2434,9 +2499,9 @@ def test_ScyllaSSTablesAnalyzer():
         'SystemConfigCollector': CollectorResult(CollectorStatus.PASSED, {}, Output(), '')
     }
 
-    # data.sstables = {directory: {sstable stem: [component suffixes]}}; files without '-' live in other_files
-    mc_table = {'/var/lib/scylla/data/some_table': {'mc-some': ['Data.db']}}
-    md_file = {'/var/lib/scylla/data': {'md-some-file': ['Data.db']}}
+    # data.sstables = {directory: {sstable stem: {component suffix: size}}}; files without '-' live in other_files
+    mc_table = {'/var/lib/scylla/data/some_table': {'mc-some': {'Data.db': 4096}}}
+    md_file = {'/var/lib/scylla/data': {'md-some-file': {'Data.db': None}}}
 
     # recommended_format from config drives the check when set
     check_analyzer(analyzer, "ScyllaSSTablesCollector", [
@@ -2444,6 +2509,7 @@ def test_ScyllaSSTablesAnalyzer():
          AnalyzerResult(AnalyzerStatus.PASSED, "No SSTables found")),
         ({'sstables': mc_table},
          AnalyzerResult(AnalyzerStatus.WARNING, "SSTable format is not 'md'")),
+        # The lists below are the shape of vitals saved before the sizes were collected: still analyzed
         ({'sstables': {'/var/lib/scylla/data/some_table': {
             'md-some': ['Data.db'],
             'mc-some-file-2': ['Data.db'],
@@ -3210,7 +3276,17 @@ def test_ScyllaConfigurationConsistencyAnalyzer_object_storage_endpoints_skipped
     ], initial_vitals=scylla_config_vitals)
 
 
-def test_ScyllaConfigurationConsistencyAnalyzer_properly_handle_tri_state_values():
+TRI_STATE_TRUE_VALUES = (True, 'true', '1', 1)
+TRI_STATE_FALSE_VALUES = (False, 'false', 0, '0')
+TRI_STATE_WARN_VALUES = ('warn',)
+
+
+@pytest.mark.parametrize('config_value, matching_values', [
+    ('1', TRI_STATE_TRUE_VALUES), ('true', TRI_STATE_TRUE_VALUES),
+    ('0', TRI_STATE_FALSE_VALUES), ('false', TRI_STATE_FALSE_VALUES),
+    ('warn', TRI_STATE_WARN_VALUES),
+])
+def test_ScyllaConfigurationConsistencyAnalyzer_properly_handle_tri_state_values(config_value, matching_values):
     """
     Ref https://github.com/scylladb/scylladb/issues/22785
 
@@ -3218,64 +3294,25 @@ def test_ScyllaConfigurationConsistencyAnalyzer_properly_handle_tri_state_values
     'true', 'false', 'warn', '0', '1'; integers 0, 1; booleans True, False.
     Thus, such values are going to be parsed into True, False booleans; 0, 1 integers or '1', '0', 'warn' strings.
     However, the corresponding value in system.config is going to be one of the following strings '1', '0',
-    'warn'.
+    'true', 'false', 'warn' (https://github.com/scylladb/scylla-doctor/issues/77).
 
     Let's test that ScyllaConfigurationConsistencyAnalyzer properly handles different 'interesting' combinations above
     correctly.
     """
 
-    # The only 'interesting' configuration of a tri-state value in system.config is either '1' or '0'.
-    # Value 'warn' is just a regular string value that we covered in other ScyllaConfigurationConsistencyAnalyzer tests
-    # above.
-    scylla_config_tri_state_true = {
-        'tri_state': {
-            'value': '1',
-            'type': 'restriction mode',
-            'source': 'config'
-        }
-    }
-
-    scylla_config_tri_state_false = {
-        'tri_state': {
-            'value': '0',
-            'type': 'restriction mode',
-            'source': 'config'
-        }
-    }
-
-    scylla_config_vitals_true = {
-        'SystemConfigCollector': CollectorResult(CollectorStatus.PASSED, scylla_config_tri_state_true, Output(), '')
-    }
-
-    scylla_config_vitals_false = {
-        'SystemConfigCollector': CollectorResult(CollectorStatus.PASSED, scylla_config_tri_state_false, Output(), '')
-    }
-
     analyzer = ScyllaConfigurationConsistencyAnalyzer({})
-    success_message = "Scylla configuration is consistent"
-    failure_message = f"Scylla configuration differs from the one present in scylla.yaml for keys: {['tri_state']}."
+    passed = AnalyzerResult(AnalyzerStatus.PASSED, "Scylla configuration is consistent")
+    failed = AnalyzerResult(
+        AnalyzerStatus.FAILED,
+        f"Scylla configuration differs from the one present in scylla.yaml for keys: {['tri_state']}.")
 
     check_analyzer(analyzer, "ScyllaConfigurationFileCollector", [
-        ({'pure_scylla_yaml': {'tri_state': True}}, AnalyzerResult(AnalyzerStatus.PASSED, success_message)),
-        ({'pure_scylla_yaml': {'tri_state': 'true'}}, AnalyzerResult(AnalyzerStatus.PASSED, success_message)),
-        ({'pure_scylla_yaml': {'tri_state': '1'}}, AnalyzerResult(AnalyzerStatus.PASSED, success_message)),
-        ({'pure_scylla_yaml': {'tri_state': 1}}, AnalyzerResult(AnalyzerStatus.PASSED, success_message)),
-        ({'pure_scylla_yaml': {'tri_state': False}}, AnalyzerResult(AnalyzerStatus.FAILED, failure_message)),
-        ({'pure_scylla_yaml': {'tri_state': 'false'}}, AnalyzerResult(AnalyzerStatus.FAILED, failure_message)),
-        ({'pure_scylla_yaml': {'tri_state': 0}}, AnalyzerResult(AnalyzerStatus.FAILED, failure_message)),
-        ({'pure_scylla_yaml': {'tri_state': '0'}}, AnalyzerResult(AnalyzerStatus.FAILED, failure_message)),
-    ], initial_vitals=scylla_config_vitals_true)
-
-    check_analyzer(analyzer, "ScyllaConfigurationFileCollector", [
-        ({'pure_scylla_yaml': {'tri_state': True}}, AnalyzerResult(AnalyzerStatus.FAILED, failure_message)),
-        ({'pure_scylla_yaml': {'tri_state': 'true'}}, AnalyzerResult(AnalyzerStatus.FAILED, failure_message)),
-        ({'pure_scylla_yaml': {'tri_state': '1'}}, AnalyzerResult(AnalyzerStatus.FAILED, failure_message)),
-        ({'pure_scylla_yaml': {'tri_state': 1}}, AnalyzerResult(AnalyzerStatus.FAILED, failure_message)),
-        ({'pure_scylla_yaml': {'tri_state': False}}, AnalyzerResult(AnalyzerStatus.PASSED, success_message)),
-        ({'pure_scylla_yaml': {'tri_state': 'false'}}, AnalyzerResult(AnalyzerStatus.PASSED, success_message)),
-        ({'pure_scylla_yaml': {'tri_state': 0}}, AnalyzerResult(AnalyzerStatus.PASSED, success_message)),
-        ({'pure_scylla_yaml': {'tri_state': '0'}}, AnalyzerResult(AnalyzerStatus.PASSED, success_message)),
-    ], initial_vitals=scylla_config_vitals_false)
+        ({'pure_scylla_yaml': {'tri_state': value}}, passed if value in matching_values else failed)
+        for value in TRI_STATE_TRUE_VALUES + TRI_STATE_FALSE_VALUES + TRI_STATE_WARN_VALUES
+    ], initial_vitals={'SystemConfigCollector': CollectorResult(
+        CollectorStatus.PASSED,
+        {'tri_state': {'value': config_value, 'type': 'restriction mode', 'source': 'config'}},
+        Output(), '')})
 
 
 def test_ScyllaConfigurationFileFormatAnalyzer_tri_state():

@@ -17,12 +17,13 @@
 
 import os
 
-from typing import Dict, Set, Iterable, Union, Sequence
+from typing import Dict, Iterable, Union, Sequence
 
 from common import DictView, ConfigParameter
 from collectors_base import (
     CollectorStatus,
     Collector,
+    ScyllaCqlAwareCollector,
     ScyllaRestApiAwareCollector,
     ScyllaSimplePerTableRestApiCollector,
 )
@@ -31,7 +32,7 @@ from models.output_entry import OutputEntryType, Level
 from utils import Executor, CqlFailedException, ServiceManager
 
 
-class LargePartitionsCellsRowsCollector(Collector):
+class LargePartitionsCellsRowsCollector(ScyllaCqlAwareCollector):
     """
     Collects the content of system.large_partitions, system.large_cells and system.large_rows tables.
     These tables are populated by Scylla when it detects unusually large data and are useful for
@@ -41,18 +42,6 @@ class LargePartitionsCellsRowsCollector(Collector):
     @property
     def name(self) -> str:
         return "Collects system.large_xxx content"
-
-    @property
-    def __collector_cql(self) -> str:
-        return "CqlshCollector"
-
-    @property
-    def __collector_scylla_config(self) -> str:
-        return "ScyllaConfigurationFileCollector"
-
-    @property
-    def depends_on(self) -> Set[str]:
-        return {self.__collector_cql, self.__collector_scylla_config}
 
     @property
     def mask(self) -> Sequence[Union[str, Iterable]]:
@@ -77,8 +66,7 @@ class LargePartitionsCellsRowsCollector(Collector):
         max_rows = self._get_config_value('max_rows')
         self._data = {}
         for table_name in ('system.large_partitions', 'system.large_cells', 'system.large_rows'):
-            query, rows = Executor.read_cql_table(
-                vitals[self.__collector_scylla_config].data, table_name, max_rows=max_rows)
+            query, rows = self._read_cql_table(vitals, table_name, max_rows=max_rows)
             self._output.put(OutputEntryType.CQL, query, rows, Level.VERBOSE)
             self._data[table_name] = rows
 
@@ -128,25 +116,13 @@ class ScyllaClusterSchemaCollector(ScyllaRestApiAwareCollector):
     def name(self) -> str:
         return "Cluster schema"
 
-    @property
-    def __collector(self) -> str:
-        return "SystemConfigCollector"
-
-    @property
-    def depends_on(self) -> Set[str]:
-        return {self.__collector}
-
     def _collect(self, vitals: DictView) -> None:
-        api_address = vitals[self.__collector].data['api_address']['value']
-        api_port = int(vitals[self.__collector].data['api_port']['value'])
-
         if not ServiceManager().scylla_server_service_active:
             self.status = CollectorStatus.FAILED
             self._message = "Cannot retrieve nodes information because 'scylla' service is down"
             return
 
-        self._data = self._read_scylla_rest_api(endpoint="/storage_proxy/schema_versions",
-                                                api_address=api_address, api_port=api_port)
+        self._data = self._read_scylla_rest_api(endpoint="/storage_proxy/schema_versions", vitals=vitals)
 
         # The REST API above returns an array of following maps:
         # {
@@ -159,7 +135,7 @@ class ScyllaClusterSchemaCollector(ScyllaRestApiAwareCollector):
         self.status = CollectorStatus.PASSED
 
 
-class ScyllaClusterSchemaDescriptionCollector(Collector):
+class ScyllaClusterSchemaDescriptionCollector(ScyllaCqlAwareCollector):
     @property
     def include_output_default(self) -> bool:
         return True
@@ -167,18 +143,6 @@ class ScyllaClusterSchemaDescriptionCollector(Collector):
     @property
     def name(self) -> str:
         return "Cluster schema description"
-
-    @property
-    def __collector_cql(self) -> str:
-        return "CqlshCollector"
-
-    @property
-    def __collector_config(self) -> str:
-        return "ScyllaConfigurationFileCollector"
-
-    @property
-    def depends_on(self) -> Set[str]:
-        return {self.__collector_cql, self.__collector_config}
 
     @property
     def mask(self) -> Sequence[Union[str, Iterable]]:
@@ -189,7 +153,7 @@ class ScyllaClusterSchemaDescriptionCollector(Collector):
 
     def _collect(self, vitals: DictView) -> None:
         command = "DESC SCHEMA"
-        output = Executor.cqlsh(command, vitals[self.__collector_config].data)
+        output = self._cqlsh(command, vitals)
 
         if not output:
             self.status = CollectorStatus.FAILED
@@ -203,27 +167,15 @@ class ScyllaClusterSchemaDescriptionCollector(Collector):
         self.status = CollectorStatus.PASSED
 
 
-class ScyllaClusterSystemKeyspacesCollector(Collector):
+class ScyllaClusterSystemKeyspacesCollector(ScyllaCqlAwareCollector):
     @property
     def name(self) -> str:
         return "Get keyspaces description"
 
-    @property
-    def __collector_cql(self) -> str:
-        return "CqlshCollector"
-
-    @property
-    def __collector_config(self) -> str:
-        return "ScyllaConfigurationFileCollector"
-
-    @property
-    def depends_on(self) -> Set[str]:
-        return {self.__collector_cql, self.__collector_config}
-
     def _collect(self, vitals: DictView) -> None:
         try:
             table_name = 'system_schema.keyspaces'
-            query, rows = Executor.read_cql_table(vitals[self.__collector_config].data, table_name)
+            query, rows = self._read_cql_table(vitals, table_name)
             self._output.put(OutputEntryType.CQL, query, rows, Level.VERBOSE)
 
             for row in rows:
@@ -235,22 +187,10 @@ class ScyllaClusterSystemKeyspacesCollector(Collector):
             self._message = f"{e}"
 
 
-class ScyllaClusterTablesDescriptionCollector(Collector):
+class ScyllaClusterTablesDescriptionCollector(ScyllaCqlAwareCollector):
     @property
     def name(self) -> str:
         return "Tables description"
-
-    @property
-    def __collector_cql(self) -> str:
-        return "CqlshCollector"
-
-    @property
-    def __collector_config(self) -> str:
-        return "ScyllaConfigurationFileCollector"
-
-    @property
-    def depends_on(self) -> Set[str]:
-        return {self.__collector_cql, self.__collector_config}
 
     def _collect(self, vitals: DictView) -> None:
         try:
@@ -258,7 +198,7 @@ class ScyllaClusterTablesDescriptionCollector(Collector):
             # compression/compaction config and the per-table REST endpoints serve them.
             for table_name, name_column, kind in (('system_schema.tables', 'table_name', 'table'),
                                                   ('system_schema.views', 'view_name', 'view')):
-                query, rows = Executor.read_cql_table(vitals[self.__collector_config].data, table_name)
+                query, rows = self._read_cql_table(vitals, table_name)
                 self._output.put(OutputEntryType.CQL, query, rows, Level.VERBOSE)
 
                 for row in rows:

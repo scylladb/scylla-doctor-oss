@@ -29,6 +29,7 @@ import io
 import json
 import numbers
 import os
+import re
 import sys
 import zipfile
 from typing import TYPE_CHECKING, List, Optional
@@ -48,6 +49,7 @@ class ConfigurationError(Exception):
 class DoctorClusterOutputFormat(enum.Enum):
     TXT = "txt"
     JSON = "json"
+    SHORT = "short"
 
     def __str__(self):
         return self.value
@@ -132,9 +134,10 @@ class Configuration:
         parser.add_argument("-sov", "--section-option-value", action="append",
                             type=Configuration.__section_option_value, default=[],
                             help="set the section option value using SECTION_NAME,OPTION_NAME,[VALUE]")
-        parser.add_argument('--output', default=DoctorClusterOutputFormat.TXT,
+        parser.add_argument('-o', '--output', default=DoctorClusterOutputFormat.TXT,
                             type=DoctorClusterOutputFormat, choices=list(DoctorClusterOutputFormat),
-                            help="Output format: 'txt' (human-readable) or 'json'. 'txt' is a default format")
+                            help="Output format: 'txt' (human-readable), 'json' or 'short' (a status line per "
+                                 "problem and a summary). 'txt' is a default format")
         parser.add_argument('--version', help="Print a version information", action="store_true")
 
         self.__args = parser.parse_args()
@@ -477,6 +480,8 @@ def analyze_cluster(config: Configuration):
 def print_results(config: Configuration, vitals: List[str], failures, warnings, inconsistencies):
     if config.output_format == DoctorClusterOutputFormat.TXT:
         print_human_readable_results(vitals, failures, warnings, inconsistencies)
+    elif config.output_format == DoctorClusterOutputFormat.SHORT:
+        print_report_results(vitals, failures, warnings, inconsistencies)
     else:  # JSON
         print_json_results(vitals, failures, warnings, inconsistencies)
 
@@ -488,6 +493,64 @@ def print_json_results(vitals: List[str], failures, warnings, inconsistencies):
 
     res = {'vitals': vitals, 'failures': failures, 'warnings': warnings, 'inconsistencies': inconsistencies}
     print(json.dumps(res, indent=4))
+
+
+def print_report_results(vitals: List[str], failures, warnings, inconsistencies):
+    """
+    Generate a compact report: a status line per failure, warning and inconsistency, then a summary.
+    Checks that passed on every node are not listed.
+    """
+    from utils import Formatter
+
+    analysis = [(status, name, f"{', '.join(nodes)}: {message}")
+                for status, checks in (('FAILED', failures), ('WARNING', warnings))
+                for name, data in checks.items()
+                for message, nodes in data.items()]
+    differences = [('FAILED', name, f"{node}: {describe_diff(base_node, diff)}")
+                   for name, data in inconsistencies.items()
+                   for base_node, node, diff in data]
+
+    for title, rows in (("Analysis", analysis), ("Inconsistencies", differences)):
+        if not rows:
+            continue
+        print(f"{title}:")
+        width = max(len(name) for _, name, _ in rows)
+        for status, name, message in rows:
+            # '[WARNING]' is the longest tag, pad the rest up to it
+            padding = " " * (len('WARNING') - len(status))
+            print(f"  [{Formatter.colorize(status, status)}]{padding}  {name:<{width}}  {message}".rstrip())
+        print()
+
+    # count checks and collectors, as the txt and json outputs do, not the printed lines: a check can give
+    # different messages on different nodes, and a collector can differ on several nodes
+    Formatter().print_report_summary([(len(vitals), ("node", "nodes"), 'SKIPPED'),
+                                      (len(warnings), ("warning", "warnings"), 'WARNING'),
+                                      (len(failures), "failed", 'FAILED'),
+                                      (len(inconsistencies), ("inconsistency", "inconsistencies"), 'FAILED')])
+
+
+def describe_diff(base_node: str, diff: dict) -> str:
+    """
+    Name the keys a node's vitals differ in, e.g. 'differs from node1 in a, b, c and 8 more (11 keys, 11 changes)'.
+    """
+    # DeepDiff paths look like "root.data['api_port'][0]" or "root.message", one per change
+    paths = [path for changes in diff.values() if isinstance(changes, (dict, list)) for path in changes]
+    keys = []
+    for path in paths:
+        match = re.match(r"root(?:\.data)?(?:\['([^']*)'\]|\.(\w+))", str(path))
+        key = (match.group(1) or match.group(2)) if match else None
+        if key and key not in keys:
+            keys.append(key)
+
+    changes = f"{len(paths)} change{'s' if len(paths) != 1 else ''}"
+    # a key DeepDiff writes another way (root.data["it's"], a list index) still counts as a change
+    if not keys:
+        return f"differs from {base_node} ({changes})" if paths else f"differs from {base_node}"
+    listed = ", ".join(keys[:3])
+    if len(keys) > 3:
+        listed += f" and {len(keys) - 3} more"
+    # The change count tells one changed value in a key from a key that differs all over
+    return f"differs from {base_node} in {listed} ({len(keys)} key{'s' if len(keys) != 1 else ''}, {changes})"
 
 
 def print_human_readable_results(vitals: List[str], failures, warnings, inconsistencies):

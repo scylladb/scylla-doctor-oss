@@ -73,14 +73,14 @@ See `scylla_doctor.py --help` for details
 | `ScyllaManagerAgentLogsCollector`           | Scylla Manager Agent logs from `journalctl --unit=scylla-manager-agent` (saved to a compressed file; skipped in containers and when the agent is not installed)                            |
 | `ScyllaServicesCollector`                   | Active and autostart status of Scylla-related services                                                                                                                  |
 | `ScyllaSeedsCollector`                      | Seed addresses from `scylla.yaml`; TCP connectivity result to each seed (IPv4 and IPv6)                                                                                 |
-| `ScyllaSSTablesCollector`                   | All files under `scylla_directory_var/data`: `data.sstables[directory][sstable stem] = [component suffixes]`, plus `data.other_files[directory] = [names without '-']` |
+| `ScyllaSSTablesCollector`                   | All files under `scylla_directory_var/data`: `data.sstables[directory][sstable stem] = {component suffix: size}`, plus `data.other_files[directory] = {name without '-': size}`. A size is in bytes, `null` when the file could not be read (e.g. compacted away meanwhile); a snapshot hardlink repeats the size of its live file |
 | `ScyllaSystemConfigurationFilesCollector`   | Parsed contents of `scylla-server`, `scylla-jmx`, and `scylla-housekeeping` sysconfig files; credential command line flags (e.g. `--ldap-bind-passwd`) are redacted     |
 | `GossipInfoCollector`                       | Per-host gossip application state (HOST_ID, TOKENS, SCHEMA, DC, RACK, STATUS, SUPPORTED_FEATURES, CDC_GENERATION_ID, etc.) from `/failure_detector/endpoints/` REST API |
 | `TokenMetadataHostsMappingCollector`        | IP-to-host-UUID mapping from `/storage_service/host_id` REST API                                                                                                        |
 | `RaftGroup0Collector`                       | Raft Group0 ID, upgrade state, and member host IDs from `system.scylla_local` and `system.raft_state`                                                                   |
 | `SystemPeersLocalCollector`                 | Per-host info (host_id, DC, rack, tokens, schema_version, etc.) from `system.peers` and `system.local`                                                                  |
 | `SystemClusterStatusCollector`              | Per-host cluster status from `system.cluster_status`                                                                                                                    |
-| `SystemTopologyCollector`                   | Rows of `system.topology` with Raft topology upgrade state; detects whether Consistent Topology is supported                                                            |
+| `SystemTopologyCollector`                   | Rows of `system.topology` with Raft topology upgrade state (no rows, not a failure, if the table is missing); detects whether Consistent Topology is supported          |
 | `SystemTabletsCollector`                    | Tablet ownership from `system.tablets` (nested `data.tables`; ownership columns only; masked from cluster drift)                                                        |
 | `LargePartitionsCellsRowsCollector`         | Rows from `system.large_partitions`, `system.large_cells`, and `system.large_rows`                                                                                      |
 | `RolePermissionsCollector`                  | Rows from `system.role_permissions`                                                                                                                                     |
@@ -119,6 +119,7 @@ A collector whose tool is not installed (`lscpu`, `ethtool`, `lspci`, `ss`, `mou
 | `DeveloperModeAnalyzer`                           | Developer mode is disabled (`DEV_MODE` is not `1` in `dev-mode.conf`)                                                                                                  |
 | `RaftEnablementAnalyzer`                          | If `consistent_cluster_management` is enabled: Raft Group0 exists and `group0_upgrade_state` is `use_post_raft_procedures`                                             |
 | `RaftTopologyEnablementAnalyzer`                  | All rows in `system.topology` have `upgrade_state = done` (skipped if Consistent Topology is not supported)                                                            |
+| `ScyllaCleanupStateAnalyzer`                      | No node has `cleanup_status = needed` in `system.topology` (warning; skipped if no node has a cleanup status: Scylla does not track it or no Consistent Topology)      |
 | `GossipInfoConsistencyAnalyzer`                   | Hosts that do not support Consistent Topology have `TOKENS` and `CDC_GENERATION_ID` in their GossipInfo                                                                |
 | `TopologyConsistencyAnalyzer`                     | Host UUID sets are identical across GossipInfo, TokenMetadata, Raft Group0, `system.peers`/`system.local`, and `system.cluster_status`                                 |
 | `DriverVersionAnalyzer`                           | Connected client drivers are at or above the minimum required version; warns if below the latest version                                                               |
@@ -165,7 +166,7 @@ A collector whose tool is not installed (`lscpu`, `ethtool`, `lspci`, `ss`, `mou
 | `ZstdCompressionLevelAnalyzer`                    | ZSTD `compression_level` in table and view schema and in-memory `system.config` `sstable_compression_user_table_options` is ≤ recommended max (default: 4)             |
 | `CloudCPUPlatformAnalyzer`                        | VM CPU platform matches the configured `expected_cpu_platform` (skipped if not configured or not applicable)                                                           |
 | `ScyllaSupportAnalyzer`                           | Scylla version is not EOL (OSS ≥ 6.1, Enterprise ≥ 2024.1 by default)                                                                                                  |
-| `ScyllaSystemConfigurationFilesAnalyzer`          | Required sysconfig files (`scylla-server`, `scylla-housekeeping`, `scylla-jmx`) are present                                                                            |
+| `ScyllaSystemConfigurationFilesAnalyzer`          | Required sysconfig files (`scylla-server`, `scylla-housekeeping` before 2026.4, `scylla-jmx`) are present                                                              |
 | `ScyllaUpdateAnalyzer`                            | Scylla is at the latest available version (fetched from repositories.scylladb.com if not configured)                                                                   |
 | `SELinuxAnalyzer`                                 | SELinux is disabled                                                                                                                                                    |
 | `StorageTypeAnalyzer`                             | Data directories are on local NVMe devices (storage detected as network-attached, such as AWS EBS, counts as non-NVMe)                                                                                                                                   |
@@ -195,13 +196,19 @@ However, defaults can be overridden through an optional configuration file of us
 | --save-vitals [Vitals file]                                            | After running collectors, store vitals in a file  (vitals.json by default). Collector `output` omitted unless included (see `--include-output`) |
 | --load-vitals [Vitals file]                                            | Instead of running Collectors, load vitals from file (vitals.json by default)                                             |
 | --include-output                                                       | Include collector `output` arrays in `--save-vitals` JSON (omitted by default to save space). Also `[General] include_output=yes` |
-| --output {full,short,json}                                             | Give out full human-readable report, short launch log, or machine-readable analyzers output for further processing        |
+| -o, --output {full,short,json,html}[,...]                              | Comma-separated outputs, in any order, e.g. `--output full,html`. `full`: human-readable report (default), ending in a `Summary:` line (analyzer counts and the failed collectors; the collector counts when no analyzer ran); statuses are coloured on a terminal unless `NO_COLOR` is set. `short`: launch log. `json`: analyzer results as JSON; make it the only stdout output when the result is parsed (`--output json,html`). `html`: write a single-file HTML report next to the vitals file (`vitals.html` by default), see [HTML report](#html-report) |
 | --print-filter PRINT_FILTER                                            | Regular expression filter to apply to Collectors and Analyzers names before printing. Print only those which name matches |
 | --list-parameters [SECTION]                                            | Print configuration parameters and defaults for every collector and analyzer. Optional SECTION limits output to one section |
 | --list-parameters-json                                                 | Output `--list-parameters` as JSON (implies `--list-parameters`)                                                                          |
 | --version                                                              | Print Scylla Doctor version and exit                                                                                      |
 | --vitals-version [Vitals file]                                         | Print version stored in a vitals file (vitals.json by default) and exit                                                   |
 | --ignore-vitals-version                                                | Skip vitals version compatibility check when loading vitals from a file                                                   |
+
+### HTML report
+
+`--output html` writes one self-contained HTML file (no external scripts, styles or fonts, so it opens offline and can be attached to a ticket). The file is named after the vitals file with an `.html` extension: `vitals.html` by default, `node1.vitals.html` for `--save-vitals node1.vitals.json` or `--load-vitals node1.vitals.json`, and `node1.html.html` for a vitals file named `node1.html`, so the vitals are never overwritten. If the file cannot be written, an error goes to stderr and the other outputs are still printed.
+
+The page has an Overview tab (counts, the failed and warning findings, a per-category summary of the analyzer results and the failed and skipped collectors) and one tab per category of checks (`Config`, `Network`, `Security`, `Storage`, `Topology`, ...). A tab lists its analyzers, then its collectors; expand a collector to see the collected data, and its output when run with `-d`/`-v` (or when the vitals were saved with it). `--print-filter` applies. The category of a collector or analyzer is the module it is defined in (`collectors/<category>.py`, `analyzers/<category>.py`).
 
 ### Filtering output
 Output can be filtered using `--print-filter` parameter.
@@ -471,7 +478,7 @@ Unless specified otherwise all following services must be both `active` and `ena
 * `scylla-server` or `scylla`
 * `scylla-jmx`
 * `node-exporter` or `scylla-node-exporter`
-* `scylla-housekeeping-daily` or `scylla-housekeeping`
+* `scylla-housekeeping-daily` or `scylla-housekeeping` (Scylla versions before 2026.4)
 * `scylla-manager-agent`
 
 | Field name (default value) | Description                                                                             |

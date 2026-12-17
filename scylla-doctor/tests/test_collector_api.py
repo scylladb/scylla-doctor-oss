@@ -29,11 +29,15 @@ import analyzers
 import collectors
 from analyzers_base import Analyzer
 from collectors_base import UnableToReadScyllaRestApi, UnsupportedRestApiEndpoint, CollectorStatus, CollectorResult, \
-    Collector
+    Collector, Output
+from collectors.config import SystemConfigCollector
+from collectors.schema import ScyllaTablesUsedDiskCollector
+from collectors.security import CqlshCollector
 from tests.helpers import DummyBaseCollector, DummyCollector, DummyFailedCollector, \
     DummyDependsOnFailedCollector, DummyCycle1Collector, DummyCycle2Collector, DummyRaisesCollector, \
     DummySkippedCollector, DummyDependsOnSkippedCollector, assert_output_gathered, DummyScyllaRestAPIAwareCollector, \
-    DummyMissingCommandCollector, DummyMissingFileCollector, DummySkippedInContainerCollector
+    DummyScyllaCqlAwareCollector, DummyMissingCommandCollector, DummyMissingFileCollector, \
+    DummySkippedInContainerCollector
 
 
 def test_dependencies(doctor_factory):
@@ -69,6 +73,61 @@ def test_dependencies(doctor_factory):
             doctor.vitals['DummyDependsOnSkippedCollector'].message)
     assert (f"Required {DummySkippedCollector.name} Collector was skipped: Skipped on purpose" in
             doctor.vitals['DummyDependsOnSkippedCollector'].message)
+
+
+def test_depends_on_merges_all_base_classes():
+    """
+    Test that depends_on returns what a class declares together with what each of its base classes declares, also
+    when several base classes declare dependencies, without the class merging them itself
+    """
+    class DummyCqlAndRestCollector(DummyScyllaCqlAwareCollector, DummyScyllaRestAPIAwareCollector):
+        @property
+        def depends_on(self):
+            return {"DummyBaseCollector"}
+
+    class DummyChildCollector(DummyCqlAndRestCollector):
+        @property
+        def depends_on(self):
+            return {"DummyCollector"}
+
+    class DummyNoOwnDependenciesCollector(DummyCqlAndRestCollector):
+        pass
+
+    merged = {'CqlshCollector', 'ScyllaConfigurationFileCollector', 'SystemConfigCollector', 'DummyBaseCollector'}
+    assert DummyCqlAndRestCollector({}, {}).depends_on == merged
+    assert DummyChildCollector({}, {}).depends_on == merged | {'DummyCollector'}
+    assert DummyNoOwnDependenciesCollector({}, {}).depends_on == merged
+
+    # Real collectors: one adding a dependency to each base class, and CqlshCollector, which the CQL base class
+    # depends on and which must not depend on itself
+    cql_dependencies = {'CqlshCollector', 'ScyllaConfigurationFileCollector'}
+    assert SystemConfigCollector({}, {}).depends_on == cql_dependencies | {'SystemPeersLocalCollector'}
+    assert CqlshCollector({}, {}).depends_on == {'ScyllaConfigurationFileCollector'}
+    assert ScyllaTablesUsedDiskCollector({}, {}).depends_on == {'SystemConfigCollector',
+                                                                'ScyllaClusterTablesDescriptionCollector'}
+
+
+def test_depends_on_self_is_a_cycle():
+    """
+    Test that a collector listing itself in depends_on is reported as a dependency cycle, not silently accepted
+    """
+    class DummySelfDependentCollector(DummyBaseCollector):
+        @property
+        def depends_on(self):
+            return {"DummySelfDependentCollector"}
+
+    collector = DummySelfDependentCollector({}, {})
+    assert collector.depends_on == {"DummySelfDependentCollector"}
+    with pytest.raises(RecursionError, match="Endless dependency cycle detected for DummySelfDependentCollector"):
+        collector.collect({}, {collector.id: collector})
+
+
+def test_depends_on_must_be_a_property():
+    """
+    Test that declaring depends_on as a plain class attribute fails when the class is defined, not later during the run
+    """
+    with pytest.raises(TypeError, match="DummyAttributeCollector.depends_on must be a property"):
+        type("DummyAttributeCollector", (DummyBaseCollector,), {'depends_on': {"DummyBaseCollector"}})
 
 
 @pytest.mark.parametrize("message,expected", [
@@ -346,6 +405,35 @@ def test_do_filter_nested_key():
     }
 
 
+class TestScyllaCqlReading:
+    scylla_config = {'native_transport_port': 9042}
+    vitals = {
+        'ScyllaConfigurationFileCollector': CollectorResult(CollectorStatus.PASSED, scylla_config, Output(), ''),
+    }
+
+    @pytest.mark.parametrize("method, executor_method, args, executor_args, kwargs, executor_kwargs", [
+        ('_cqlsh', 'cqlsh', ("HELP", vitals), ("HELP", scylla_config), {}, {'user': None, 'password': None}),
+        ('_cqlsh', 'cqlsh', ("HELP", vitals), ("HELP", scylla_config), {'user': 'u', 'password': 'p'},
+         {'user': 'u', 'password': 'p'}),
+        ('_read_cql_query', 'read_cql_query', (vitals, "SELECT a FROM b"), (scylla_config, "SELECT a FROM b"), {},
+         {}),
+        ('_read_cql_table_columns', 'read_cql_table_columns', (vitals, "ks.t"), (scylla_config, "ks.t"), {}, {}),
+        ('_read_cql_table', 'read_cql_table', (vitals, "ks.t"), (scylla_config, "ks.t"), {},
+         {'columns': None, 'max_rows': -1}),
+        ('_read_cql_table', 'read_cql_table', (vitals, "ks.t"), (scylla_config, "ks.t"),
+         {'columns': ['a'], 'max_rows': 2}, {'columns': ['a'], 'max_rows': 2}),
+    ])
+    def test_cql_methods_pass_scylla_config_to_executor(self, method, executor_method, args, executor_args, kwargs,
+                                                        executor_kwargs):
+        """
+        Test that each CQL method calls the Executor one with the Scylla configuration taken from the vitals, the
+        other arguments unchanged, and returns its result
+        """
+        with patch.object(Executor, executor_method, return_value='result') as mock_executor_method:
+            assert getattr(DummyScyllaCqlAwareCollector({}, {}), method)(*args, **kwargs) == 'result'
+        mock_executor_method.assert_called_once_with(*executor_args, **executor_kwargs)
+
+
 class TestScyllaRestApiReading:
     swagger_response = """
     {
@@ -365,6 +453,15 @@ class TestScyllaRestApiReading:
     }
     """
 
+    # The REST API address and port as SystemConfigCollector reports them: the port is a string
+    api_address = "127.0.0.1"
+    api_port = 10000
+    vitals = {
+        'SystemConfigCollector': CollectorResult(
+            CollectorStatus.PASSED, {'api_address': {'value': api_address}, 'api_port': {'value': str(api_port)}},
+            Output(), ''),
+    }
+
     @patch('utils.Executor.get_url_content')
     def test_read_scylla_rest_api_supported(self, mock_get_url_content):
         """
@@ -372,14 +469,12 @@ class TestScyllaRestApiReading:
         """
         mock_get_url_content.return_value = self.swagger_response
         test_collector = DummyScyllaRestAPIAwareCollector({}, {})
-        api_address = "127.0.0.1"
-        api_port = 10000
-        rest_output = test_collector._read_scylla_rest_api("/system/my_endpoint", api_address, api_port)
+        rest_output = test_collector._read_scylla_rest_api("/system/my_endpoint", self.vitals)
         assert rest_output == json.loads(self.swagger_response)
-        test_collector.collect({}, {})
+        test_collector.collect(dict(self.vitals), {'SystemConfigCollector': DummyBaseCollector({}, {})})
         # Verify that the API endpoint output is gathered in the collector output
         assert_output_gathered(test_collector.result, OutputEntryType.API,
-                               name=f"http://{api_address}:{api_port}/system/my_endpoint")
+                               name=f"http://{self.api_address}:{self.api_port}/system/my_endpoint")
 
     @patch('utils.Executor.get_url_content')
     def test_read_scylla_rest_api_unsupported(self, mock_get_url_content):
@@ -390,14 +485,14 @@ class TestScyllaRestApiReading:
         # Unsupported endpoint base
         test_collector = DummyScyllaRestAPIAwareCollector({}, {})
         with pytest.raises(UnsupportedRestApiEndpoint) as exc_info:
-            test_collector._read_scylla_rest_api("/pystem/my_endpoint", "127.0.0.1", 10000)
+            test_collector._read_scylla_rest_api("/pystem/my_endpoint", self.vitals)
         assert str(exc_info.value) == "Unsupported REST API endpoint base: /pystem"
         assert test_collector.status == CollectorStatus.SKIPPED
 
         # Base is supported but the whole endpoint is not supported
         test_collector = DummyScyllaRestAPIAwareCollector({}, {})
         with pytest.raises(UnsupportedRestApiEndpoint) as exc_info:
-            test_collector._read_scylla_rest_api("/system/not_my_endpoint", "127.0.0.1", 10000)
+            test_collector._read_scylla_rest_api("/system/not_my_endpoint", self.vitals)
         assert str(exc_info.value) == "Unsupported REST API endpoint: /system/not_my_endpoint"
         assert test_collector.status == CollectorStatus.SKIPPED
 
@@ -407,12 +502,11 @@ class TestScyllaRestApiReading:
         Test reading a Scylla REST API when REST API is unresponsive
         """
         mock_get_url_content.return_value = None
-        api_address = "127.0.0.1"
-        api_port = 10000
         test_collector = DummyScyllaRestAPIAwareCollector({}, {})
         with pytest.raises(UnableToReadScyllaRestApi) as exc_info:
-            test_collector._read_scylla_rest_api("/pystem/my_endpoint", api_address, api_port)
-        assert str(exc_info.value) == f"Unable to read Scylla REST API: http://{api_address}:{api_port}/api-doc/"
+            test_collector._read_scylla_rest_api("/pystem/my_endpoint", self.vitals)
+        assert str(exc_info.value) == (f"Unable to read Scylla REST API: "
+                                       f"http://{self.api_address}:{self.api_port}/api-doc/")
         assert test_collector.status == CollectorStatus.FAILED
 
     @patch('utils.Executor.get_url_content')
@@ -438,22 +532,20 @@ class TestScyllaRestApiReading:
         }
         """
         mock_get_url_content.return_value = bad_swagger_response
-        api_address = "127.0.0.1"
-        api_port = 10000
         test_collector = DummyScyllaRestAPIAwareCollector({}, {})
 
         # Bad swagger response format - 'apis' field is missing
         with pytest.raises(ValueError) as exc_info:
-            test_collector._read_scylla_rest_api("/system/my_endpoint", api_address, api_port)
-        assert str(exc_info.value) == (f"Unexpected output format of http://{api_address}:{api_port}/api-doc/ endpoint:"
-                                       f" 'apis' field is missing")
+            test_collector._read_scylla_rest_api("/system/my_endpoint", self.vitals)
+        assert str(exc_info.value) == (f"Unexpected output format of http://{self.api_address}:{self.api_port}/api-doc/"
+                                       f" endpoint: 'apis' field is missing")
         assert test_collector.status == CollectorStatus.FAILED
 
         # Bad endpoint formats:
         # No leading slash
         test_collector = DummyScyllaRestAPIAwareCollector({}, {})
         with pytest.raises(ValueError) as exc_info:
-            test_collector._read_scylla_rest_api("system/my_endpoint", api_address, api_port)
+            test_collector._read_scylla_rest_api("system/my_endpoint", self.vitals)
         assert str(exc_info.value) == ("Invalid endpoint: system/my_endpoint. Endpoint must be an absolute path "
                                        "starting with '/'")
         assert test_collector.status == CollectorStatus.FAILED
@@ -461,6 +553,6 @@ class TestScyllaRestApiReading:
         # Empty endpoint
         test_collector = DummyScyllaRestAPIAwareCollector({}, {})
         with pytest.raises(ValueError) as exc_info:
-            test_collector._read_scylla_rest_api("/", api_address, api_port)
+            test_collector._read_scylla_rest_api("/", self.vitals)
         assert str(exc_info.value) == "Invalid endpoint: /"
         assert test_collector.status == CollectorStatus.FAILED
